@@ -143,7 +143,7 @@ fn rewritten_library_is_interrupted_at_a_safepoint() {
 /// a requested poll never happens and the loop runs until the deadline callback gives up.
 ///
 /// It also checks that the loop stays preemptible after a poll was requested and could not be
-/// made. Before wasmos `980fc2f`, the engine kept the request bit in the deadline it cached, and
+/// made. Before wasmos `16b3829`, the engine kept the request bit in the deadline it cached, and
 /// this loop never reached a deadline again.
 #[test]
 fn library_without_the_import_is_not_interrupted() {

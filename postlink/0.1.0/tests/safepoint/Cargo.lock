@@ -860,7 +860,7 @@ dependencies = [
 [[package]]
 name = "wasmos-abi"
 version = "0.1.0"
-source = "git+https://github.com/submilli/wasmos.git?rev=980fc2f10a8d4204f9fbb84029354c9d198f10b8#980fc2f10a8d4204f9fbb84029354c9d198f10b8"
+source = "git+https://github.com/submilli/wasmos.git?rev=16b3829bb3ec2d4bf18e4b3d5ed3cf3b1fefd831#16b3829bb3ec2d4bf18e4b3d5ed3cf3b1fefd831"
 
 [[package]]
 name = "wasmos-postlink"
