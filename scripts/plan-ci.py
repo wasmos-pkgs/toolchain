@@ -8,6 +8,7 @@ from collections import defaultdict, deque
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 
@@ -96,7 +97,7 @@ def main() -> None:
 
     if args.tag:
         tag_str = args.tag.strip()
-        if tag_str.startswith("release-"):
+        if tag_str.startswith("release-") or re.match(r"^v?\d+\.\d+", tag_str):
             seeds = set(all_tools.keys())
         else:
             matched = [tid for tid, cfg in all_tools.items() if str(cfg["_tag"]) == tag_str]
