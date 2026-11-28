@@ -13,20 +13,19 @@ use std::path::PathBuf;
 
 use wasm_encoder::reencode::{self, Reencode};
 use wasm_encoder::{
-    BlockType as EncBlockType, Catch as EncCatch, CodeSection, CustomSection, ExportKind,
-    Function, FunctionSection, Instruction, MemArg, MemArgTarget, Module, NameSection,
-    ValType as EncValType,
+    BlockType as EncBlockType, Catch as EncCatch, CodeSection, CustomSection, ExportKind, Function,
+    FunctionSection, Instruction, MemArg, MemArgTarget, Module, NameSection, ValType as EncValType,
+};
+use wasmos_abi::syscalls::{lookup_by_import_name, LINUX_MODULE};
+use wasmos_abi::{
+    kernel_block, TargetHeader, SUBMILLI_KERNEL_BLOCK_IMPORT, SUBMILLI_MODULE, TARGET_ABI_MAJOR,
+    TARGET_ABI_MINOR, TARGET_PROFILE_WASM64_MUSL, TARGET_SECTION_NAME,
 };
 use wasmparser::{
     BinaryReader, BinaryReaderError, BlockType, Catch, CodeSectionReader, CompositeInnerType,
     CustomSectionReader, ElementItems, ExportSectionReader, ExternalKind, FuncType, FunctionBody,
     FunctionSectionReader, Name, NameSectionReader, Operator, Parser, Payload, RefType, TypeRef,
     ValType, Validator, WasmFeatures,
-};
-use wasmos_abi::syscalls::{lookup_by_import_name, LINUX_MODULE};
-use wasmos_abi::{
-    kernel_block, TargetHeader, SUBMILLI_KERNEL_BLOCK_IMPORT, SUBMILLI_MODULE, TARGET_ABI_MAJOR,
-    TARGET_ABI_MINOR, TARGET_PROFILE_WASM64_MUSL, TARGET_SECTION_NAME,
 };
 
 pub const FORK_EXPORTS_SECTION_NAME: &str = "submilli.fork_exports";
@@ -49,11 +48,17 @@ impl fmt::Display for PostlinkError {
             Self::Reencode(msg) => write!(f, "wasm reencode error: {msg}"),
             Self::InvalidTargetHeader => write!(f, "invalid submilli.target custom section"),
             Self::MissingGlobalExport(name) => {
-                write!(f, "fork-instrumented module missing required global export `{name}`")
+                write!(
+                    f,
+                    "fork-instrumented module missing required global export `{name}`"
+                )
             }
             Self::InvalidIndex(ctx) => write!(f, "out-of-bounds index in {ctx}"),
             Self::UnsupportedForkConstruct(msg) => {
-                write!(f, "unsupported Wasm construct in fork-reachable function: {msg}")
+                write!(
+                    f,
+                    "unsupported Wasm construct in fork-reachable function: {msg}"
+                )
             }
             Self::Validation(e) => write!(f, "rewritten Wasm failed validation: {e}"),
         }
@@ -118,7 +123,8 @@ impl ModuleInfo {
 
     fn func_type(&self, func_idx: u32) -> Result<&FuncType, PostlinkError> {
         let imp_len = self.imported_funcs.len();
-        let idx_usize = usize::try_from(func_idx).map_err(|_| PostlinkError::InvalidIndex("func"))?;
+        let idx_usize =
+            usize::try_from(func_idx).map_err(|_| PostlinkError::InvalidIndex("func"))?;
         let type_idx = if let Some(imp) = self.imported_funcs.get(idx_usize) {
             imp.type_idx
         } else {
@@ -339,7 +345,8 @@ fn analyze_module(
                             let may_fork_cross_dso = !is_process_fork
                                 && import.module == "env"
                                 && (external_fork_syms.contains(import.name)
-                                    || (has_dylink_hint && !known_so_exports.contains(import.name)));
+                                    || (has_dylink_hint
+                                        && !known_so_exports.contains(import.name)));
                             info.imported_funcs.push(ImportedFunc {
                                 type_idx,
                                 is_process_fork,
@@ -417,8 +424,8 @@ fn analyze_module(
                 info.dylink_needed = parse_dylink_needed(sec.data());
             }
             Payload::CustomSection(sec) if sec.name() == TARGET_SECTION_NAME => {
-                let hdr =
-                    TargetHeader::decode(sec.data()).map_err(|_| PostlinkError::InvalidTargetHeader)?;
+                let hdr = TargetHeader::decode(sec.data())
+                    .map_err(|_| PostlinkError::InvalidTargetHeader)?;
                 info.target_header = Some(hdr);
             }
             _ => {}
@@ -485,7 +492,9 @@ fn process_exports(
 
 /// Compute the set of all function indices (both imported fork syscalls and
 /// defined functions) that can transitively invoke a process-forking import.
-fn compute_fork_reachable(info: &ModuleInfo) -> Result<(BTreeSet<u32>, BTreeSet<FuncType>), PostlinkError> {
+fn compute_fork_reachable(
+    info: &ModuleInfo,
+) -> Result<(BTreeSet<u32>, BTreeSet<FuncType>), PostlinkError> {
     let mut fork_funcs = BTreeSet::new();
     for (idx, imp) in info.imported_funcs.iter().enumerate() {
         if imp.is_process_fork || imp.may_fork_cross_dso {
@@ -660,7 +669,10 @@ fn list_fork_range(nodes: &[AstNode<'_>]) -> Option<(u32, u32)> {
         .fold(None, |acc, n| merge_ranges(acc, n.fork_range()))
 }
 
-fn block_sig(info: &ModuleInfo, blockty: BlockType) -> Result<(Vec<ValType>, Vec<ValType>), PostlinkError> {
+fn block_sig(
+    info: &ModuleInfo,
+    blockty: BlockType,
+) -> Result<(Vec<ValType>, Vec<ValType>), PostlinkError> {
     match blockty {
         BlockType::Empty => Ok((Vec::new(), Vec::new())),
         BlockType::Type(t) => Ok((Vec::new(), vec![t])),
@@ -744,10 +756,14 @@ impl ScopeState {
 }
 
 impl<'m> TypeTracker<'m> {
-    fn parse_body(&mut self, ops: &[Operator<'m>]) -> Result<(Vec<AstNode<'m>>, bool), PostlinkError> {
+    fn parse_body(
+        &mut self,
+        ops: &[Operator<'m>],
+    ) -> Result<(Vec<AstNode<'m>>, bool), PostlinkError> {
         let mut pos = 0_usize;
         let func_state = ScopeState::new(Vec::new());
-        let (nodes, end_poly, next_pos, saw_else) = self.parse_seq(ops, &mut pos, func_state, false)?;
+        let (nodes, end_poly, next_pos, saw_else) =
+            self.parse_seq(ops, &mut pos, func_state, false)?;
         if saw_else || next_pos != ops.len() {
             return Err(PostlinkError::UnsupportedForkConstruct(
                 "unexpected trailing operators after function end".into(),
@@ -1712,7 +1728,10 @@ impl<'m> FuncEmitter<'m> {
     ) -> Result<(), PostlinkError> {
         // if (i32.load(kb + STATE_OFFSET) == STATE_UNWINDING)
         self.emit_compute_kb_addr(out);
-        out.push(Instruction::I32Load(memarg_64(kernel_block::STATE_OFFSET, 2)));
+        out.push(Instruction::I32Load(memarg_64(
+            kernel_block::STATE_OFFSET,
+            2,
+        )));
         out.push(Instruction::I32Const(
             i32::try_from(kernel_block::STATE_UNWINDING).unwrap_or(1),
         ));
@@ -1807,7 +1826,10 @@ impl<'m> FuncEmitter<'m> {
 
         // if (i32.load(kb + STATE_OFFSET) == STATE_REWINDING)
         self.emit_compute_kb_addr(out);
-        out.push(Instruction::I32Load(memarg_64(kernel_block::STATE_OFFSET, 2)));
+        out.push(Instruction::I32Load(memarg_64(
+            kernel_block::STATE_OFFSET,
+            2,
+        )));
         out.push(Instruction::I32Const(
             i32::try_from(kernel_block::STATE_REWINDING).unwrap_or(2),
         ));
@@ -2918,7 +2940,10 @@ impl<'m> ForkRewriter<'m> {
             }
         }
         func.instruction(&Instruction::LocalTee(kb_local))
-            .instruction(&Instruction::I32Load(memarg_64(kernel_block::STATE_OFFSET, 2)))
+            .instruction(&Instruction::I32Load(memarg_64(
+                kernel_block::STATE_OFFSET,
+                2,
+            )))
             .instruction(&Instruction::I32Const(
                 i32::try_from(kernel_block::STATE_REWINDING).unwrap_or(2),
             ))
@@ -2929,7 +2954,10 @@ impl<'m> ForkRewriter<'m> {
             .instruction(&Instruction::I32Const(
                 i32::try_from(kernel_block::STATE_RUNNING).unwrap_or(0),
             ))
-            .instruction(&Instruction::I32Store(memarg_64(kernel_block::STATE_OFFSET, 2)))
+            .instruction(&Instruction::I32Store(memarg_64(
+                kernel_block::STATE_OFFSET,
+                2,
+            )))
             .instruction(&Instruction::LocalGet(kb_local))
             .instruction(&Instruction::I64Load(memarg_64(
                 kernel_block::FORK_RESULT_OFFSET,
@@ -3007,7 +3035,9 @@ pub fn rewrite_module_with_paths(
             .ok_or(PostlinkError::MissingGlobalExport("__tls_base"))?;
         let kb_offset_global = info
             .kb_offset_global
-            .ok_or(PostlinkError::MissingGlobalExport("__submilli_kernel_block"))?;
+            .ok_or(PostlinkError::MissingGlobalExport(
+                "__submilli_kernel_block",
+            ))?;
         KbMode::StaticTls {
             tls_base_global,
             kb_offset_global,
@@ -3096,12 +3126,12 @@ mod tests {
         FunctionSection, GlobalType, ImportSection, Instruction, MemoryType, Module, TypeSection,
         ValType,
     };
-    use wasmparser::{Parser, Payload};
     use wasmos_abi::syscalls::LINUX_MODULE;
     use wasmos_abi::{
         TargetHeader, SUBMILLI_KERNEL_BLOCK_IMPORT, SUBMILLI_MEMORY_IMPORT, SUBMILLI_MODULE,
         TARGET_ABI_MAJOR, TARGET_ABI_MINOR, TARGET_PROFILE_WASM64_MUSL, TARGET_SECTION_NAME,
     };
+    use wasmparser::{Parser, Payload};
 
     fn build_fork_module(import_module: &str, target_payload: [u8; 16]) -> Vec<u8> {
         let mut module = Module::new();
@@ -3184,8 +3214,7 @@ mod tests {
         assert_eq!(stats.fork_reachable_functions, 1);
 
         let raw = extract_target_header(&rewritten).ok_or(PostlinkError::InvalidTargetHeader)?;
-        let decoded =
-            TargetHeader::decode(&raw).map_err(|_| PostlinkError::InvalidTargetHeader)?;
+        let decoded = TargetHeader::decode(&raw).map_err(|_| PostlinkError::InvalidTargetHeader)?;
         assert_eq!(decoded.major, 2);
         assert_eq!(decoded.minor, 0);
         assert_eq!(decoded.profile, 0);
