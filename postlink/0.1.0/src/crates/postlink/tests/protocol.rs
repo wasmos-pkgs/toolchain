@@ -266,6 +266,21 @@ fn run_with(wasm: &[u8], decisions: &[i64], instrumented: bool, dynamic: bool) -
             }
         })
         .unwrap();
+    // The signal-poll import postlink adds to position-independent modules. Only the patched
+    // engine calls it (`tests/safepoint`), so here it must never run.
+    for import in module.imports() {
+        if import.name() == "__submilli_signal_poll" {
+            linker
+                .func_wrap(
+                    import.module(),
+                    import.name(),
+                    || -> wasmtime::Result<()> {
+                        panic!("__submilli_signal_poll called by stock Wasmtime")
+                    },
+                )
+                .unwrap();
+        }
+    }
     // The gates' imports. Only `i64 -> i64` has dynamic code behind it here.
     for import in module.imports() {
         let ExternType::Func(ty) = import.ty() else {
@@ -385,6 +400,22 @@ fn fixture(extra_imports: &str, body: &str) -> Vec<u8> {
 )"#
     );
     wat::parse_str(&text).unwrap()
+}
+
+/// [`fixture`] for a position-independent module: the same, with a `dylink.0` section.
+fn pic_fixture(extra_imports: &str, body: &str) -> Vec<u8> {
+    let mut wasm = fixture(extra_imports, body);
+    // An empty `dylink.0` section: a custom section is id 0, its size, then its name.
+    let name = b"dylink.0";
+    let mut section = vec![
+        0_u8,
+        u8::try_from(name.len() + 1).unwrap(),
+        u8::try_from(name.len()).unwrap(),
+    ];
+    section.extend_from_slice(name);
+    // Custom sections may appear anywhere after the header; put it first.
+    wasm.splice(8..8, section);
+    wasm
 }
 
 /// Rewrite `wasm` and compare protocol runs with reference runs for every decision vector of
@@ -1377,4 +1408,134 @@ fn report_compares_the_module_with_and_without_the_flag() {
         rewrite_module_with_options(&instrumented, &[], MAY_FORK),
         Err(PostlinkError::AlreadyInstrumented)
     ));
+}
+
+// ---- the signal-poll import of position-independent modules ---------------------------------
+
+fn func_import_types(
+    wasm: &[u8],
+) -> Vec<(
+    String,
+    String,
+    Vec<wasmparser::ValType>,
+    Vec<wasmparser::ValType>,
+)> {
+    let mut types = Vec::new();
+    let mut out = Vec::new();
+    for payload in Parser::new(0).parse_all(wasm) {
+        match payload.unwrap() {
+            Payload::TypeSection(reader) => {
+                for ty in reader.into_iter_err_on_gc_types() {
+                    types.push(ty.unwrap());
+                }
+            }
+            Payload::ImportSection(reader) => {
+                for import in reader.into_imports() {
+                    let import = import.unwrap();
+                    if let TypeRef::Func(idx) = import.ty {
+                        let fty = &types[usize::try_from(idx).unwrap()];
+                        out.push((
+                            import.module.to_string(),
+                            import.name.to_string(),
+                            fty.params().to_vec(),
+                            fty.results().to_vec(),
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn has_poll_import(wasm: &[u8]) -> bool {
+    func_import_types(wasm)
+        .iter()
+        .any(|(module, name, params, results)| {
+            module == "env"
+                && name == "__submilli_signal_poll"
+                && params.is_empty()
+                && results.is_empty()
+        })
+}
+
+/// A shared library that never calls the poll gets the import the engine needs, with the type
+/// it looks for, and still behaves the same.
+#[test]
+fn pic_module_gains_the_signal_poll_import() {
+    let body = r#"(type $j_j (func (param i64) (result i64)))
+           (table $t i64 4 4 funcref)
+           (elem (table $t) (i64.const 2) func $double)
+           (func $double (type $j_j) (i64.mul (local.get 0) (i64.const 2)))
+           ;; `for (;;) {}`: no call, so no import of the poll either
+           (func $spin (export "spin") (loop (br 0)))
+           (func $start
+             (call $log (i64.const 7))
+             (call $put (i64.const 0)
+               (call_indirect $t (type $j_j) (i64.const 21) (i64.const 2))))"#;
+    let wasm = pic_fixture("", body);
+    assert!(!has_poll_import(&wasm));
+    let (rewritten, stats) = rewrite_module(&wasm).unwrap();
+    assert!(stats.signal_poll_import_added);
+    assert!(has_poll_import(&rewritten));
+    assert_eq!(run(&rewritten, &[], false), run(&wasm, &[], false));
+
+    // Running the tool again adds nothing.
+    let (again, stats) = rewrite_module(&rewritten).unwrap();
+    assert!(!stats.signal_poll_import_added);
+    assert_eq!(again, rewritten);
+}
+
+/// The appended import shifts every defined function, gates and fork trampolines included;
+/// a forking library still goes through the fork protocol correctly.
+#[test]
+fn pic_module_that_forks_through_a_pointer_gains_the_import() {
+    let wasm = pic_fixture(
+        "",
+        r#"(type $cb (func (param i64) (result i64)))
+           (table $t i64 4 4 funcref)
+           (elem (table $t) (i64.const 2) func $forker $plain)
+           (func $forker (type $cb) (i64.add (local.get 0) (call $fork)))
+           (func $plain (type $cb) (i64.mul (local.get 0) (i64.const 2)))
+           (func $apply (param $f i64) (param $x i64) (result i64)
+             (call $log (local.get $f))
+             (call_indirect $t (type $cb) (local.get $x) (local.get $f)))
+           (func $start
+             (call $put (i64.const 0) (call $apply (i64.const 2) (i64.const 50)))
+             (call $put (i64.const 1) (call $apply (i64.const 3) (i64.const 50))))"#,
+    );
+    let rewritten = differential(&wasm, 1);
+    assert!(has_poll_import(&rewritten));
+}
+
+/// Only position-independent modules that have no poll of their own get the import.
+#[test]
+fn modules_with_a_poll_or_without_dylink_are_left_alone() {
+    let spin = r#"(func $spin (export "spin") (loop (br 0)))
+                  (func $start (call $put (i64.const 0) (i64.const 1)))"#;
+
+    // Statically linked: libc is inside, and defines the poll.
+    let (out, stats) = rewrite_module(&fixture("", spin)).unwrap();
+    assert!(!stats.signal_poll_import_added);
+    assert!(!has_poll_import(&out));
+
+    // libc.so: defines and exports the poll.
+    let libc_like = pic_fixture(
+        "",
+        r#"(func $poll (export "__submilli_signal_poll"))
+           (func $start (call $poll) (call $put (i64.const 0) (i64.const 1)))"#,
+    );
+    let (out, stats) = rewrite_module(&libc_like).unwrap();
+    assert!(!stats.signal_poll_import_added);
+    assert_eq!(out, libc_like);
+
+    // A library that calls the poll already imports it.
+    let importer = pic_fixture(
+        r#"(import "env" "__submilli_signal_poll" (func $poll))"#,
+        r#"(func $start (call $put (i64.const 0) (i64.const 1)))"#,
+    );
+    let (out, stats) = rewrite_module(&importer).unwrap();
+    assert!(!stats.signal_poll_import_added);
+    assert_eq!(out, importer);
 }

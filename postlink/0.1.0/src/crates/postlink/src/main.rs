@@ -132,6 +132,12 @@ fn run() -> Result<(), String> {
             stats.gates,
             stats.gated_calls
         );
+        if stats.signal_poll_import_added {
+            let _ = writeln!(
+                io::stderr(),
+                "wasmos-postlink: {in_path}: added import env.__submilli_signal_poll"
+            );
+        }
         if let Some(class) = stats.fork_class {
             let _ = writeln!(
                 io::stderr(),

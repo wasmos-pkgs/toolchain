@@ -11,7 +11,12 @@
 //! tells the two apart and sends the second kind to the kernel through
 //! `submilli.dyncall_<sig>`.
 //!
-//! A module with no indirect call that cannot fork passes through unchanged.
+//! **The signal-poll import** (`docs/abi.md` section 10.2). The engine reaches a signal
+//! handler at its epoch safepoints by calling the module's `__submilli_signal_poll`. A
+//! position-independent module other than libc does not define it, and has no import of it
+//! unless it calls it; such a module gets the import `env.__submilli_signal_poll` appended.
+//!
+//! A module with nothing to change passes through unchanged.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
@@ -39,6 +44,10 @@ use wasmparser::{
 };
 
 pub const FORK_EXPORTS_SECTION_NAME: &str = "submilli.fork_exports";
+
+/// Module of the signal-poll import added to position-independent modules
+/// (`docs/abi.md` section 10.2).
+pub const SIGNAL_POLL_IMPORT_MODULE: &str = "env";
 
 #[derive(Debug)]
 pub enum PostlinkError {
@@ -121,6 +130,8 @@ pub struct PostlinkStats {
     pub gated_calls: usize,
     /// `None` when the module had been instrumented by an earlier run and was not analysed.
     pub fork_class: Option<ForkClass>,
+    /// Whether the import `env.__submilli_signal_poll` was appended.
+    pub signal_poll_import_added: bool,
 }
 
 /// Options of [`rewrite_module_with_options`].
@@ -3754,6 +3765,7 @@ fn rewrite(
         gates: 0,
         gated_calls: 0,
         fork_class,
+        signal_poll_import_added: false,
     };
 
     // If already instrumented by an earlier postlink invocation, validate and return as-is.
@@ -3815,7 +3827,9 @@ fn rewrite(
         header_flags,
     };
     let sets_flags = header_flags != 0 && info.target_header.is_some();
-    if !mode.instrument && !mode.gate && !sets_flags {
+    let mut plan = IndexPlan::default();
+    let poll_import = plan_signal_poll_import(&info, &mut plan)?;
+    if !mode.instrument && !mode.gate && !sets_flags && !poll_import {
         validate_wasm(wasm)?;
         return Ok((wasm.to_vec(), unchanged(Some(fork_class))));
     }
@@ -3826,14 +3840,7 @@ fn rewrite(
     } else {
         none
     };
-    let out_bytes = apply_rewrite(
-        wasm,
-        &info,
-        &fork_funcs,
-        &fork_indirect_sigs,
-        IndexPlan::default(),
-        mode,
-    )?;
+    let out_bytes = apply_rewrite(wasm, &info, &fork_funcs, &fork_indirect_sigs, plan, mode)?;
 
     Ok((
         out_bytes,
@@ -3844,8 +3851,52 @@ fn rewrite(
             gates: info.gate_sigs.len(),
             gated_calls: info.gate_sites,
             fork_class: Some(fork_class),
+            signal_poll_import_added: poll_import,
         },
     ))
+}
+
+/// Add `env.__submilli_signal_poll` (`() -> ()`) to `plan` when `info` is a
+/// position-independent module that neither defines nor imports a function by that name
+/// (`docs/abi.md` section 10.2). Returns whether it was added.
+///
+/// The engine calls that function at its epoch safepoints when the kernel asks it to, so
+/// that a signal handler can interrupt a loop that makes no calls. It finds the function by
+/// name, as an export or as an import, and a library that never calls the poll has neither.
+/// The kernel's dynamic linker binds the import to libc's exported poll.
+///
+/// A statically linked module always contains libc, and so defines the poll.
+fn plan_signal_poll_import(info: &ModuleInfo, plan: &mut IndexPlan) -> Result<bool, PostlinkError> {
+    let defines = info
+        .exported_funcs
+        .iter()
+        .any(|(name, _)| name == EXPORT_SIGNAL_POLL);
+    let imports = info
+        .imported_funcs
+        .iter()
+        .any(|imp| imp.name == EXPORT_SIGNAL_POLL);
+    if !info.has_dylink || defines || imports {
+        return Ok(false);
+    }
+    let void = FuncType::new([], []);
+    let type_idx = match info.types.iter().position(|ty| ty.as_ref() == Some(&void)) {
+        Some(idx) => idx,
+        None => {
+            plan.types.push(void);
+            info.types
+                .len()
+                .checked_add(plan.types.len())
+                .and_then(|n| n.checked_sub(1))
+                .ok_or(PostlinkError::InvalidIndex("signal poll type"))?
+        }
+    };
+    plan.func_imports.push(AddedFuncImport {
+        module: SIGNAL_POLL_IMPORT_MODULE.to_string(),
+        name: EXPORT_SIGNAL_POLL.to_string(),
+        type_idx: u32::try_from(type_idx)
+            .map_err(|_| PostlinkError::InvalidIndex("signal poll type"))?,
+    });
+    Ok(true)
 }
 
 /// Size of a module's code section, 0 when it has none.

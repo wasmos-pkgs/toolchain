@@ -1,0 +1,22 @@
+[package]
+name = "safepoint"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+description = "Shows that a shared library rewritten by postlink can be interrupted at an engine safepoint"
+
+# A test-only crate, outside postlink's workspace: it needs the kernel's patched Wasmtime,
+# which run-safepoint.sh places in vendor/ (see ../run-safepoint.sh).
+[dependencies]
+
+[dev-dependencies]
+wasmos-postlink = { path = "../../src/crates/postlink" }
+wat = "1"
+wasmtime = { version = "=49.0.6", default-features = false, features = ["cranelift", "runtime", "std", "async", "gc", "gc-drc"] }
+
+[patch.crates-io]
+wasmtime = { path = "vendor/wasmtime-49.0.6" }
+wasmtime-internal-cranelift = { path = "vendor/wasmtime-internal-cranelift-49.0.6" }
+
+[workspace]

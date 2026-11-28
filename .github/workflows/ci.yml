@@ -121,6 +121,13 @@ jobs:
         shell: bash
         run: cargo test --locked --manifest-path "${{ matrix.tool }}/src/Cargo.toml"
 
+      # A shared library rewritten by postlink, interrupted at an engine safepoint of the
+      # kernel's patched Wasmtime, which the script builds from crates.io and the wasmos patches.
+      - name: Test ${{ matrix.tool }} with the kernel's engine
+        if: matrix.host == 'linux-amd64'
+        shell: bash
+        run: sh "${{ matrix.tool }}/tests/run-safepoint.sh"
+
       - name: Build ${{ matrix.tool }} (${{ matrix.host }})
         shell: bash
         run: python3 "${{ matrix.tool }}/build.py" --dist-dir dist
