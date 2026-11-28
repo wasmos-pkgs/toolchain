@@ -14,6 +14,7 @@ LINK_RUSTUP=1
 POSTLINK_TAG="${WASMOS_POSTLINK_TAG:-postlink-0.1.0_submilli-0.1}"
 LLVM_TAG="${WASMOS_LLVM_TAG:-llvm-21.1.8_submilli-0.1}"
 MUSL_TAG="${WASMOS_MUSL_TAG:-musl-1.2.5_submilli-0.1}"
+LIBCXX_TAG="${WASMOS_LIBCXX_TAG:-libcxx-21.1.8_submilli-0.1}"
 RUSTC_TAG="${WASMOS_RUSTC_TAG:-rustc-1.94.1_submilli-0.1}"
 
 while [ "$#" -gt 0 ]; do
@@ -148,11 +149,25 @@ mkdir -p "$STAGE/rustc"
 download_and_verify "$POSTLINK_TAG" "${POSTLINK_TAG}-${HOST}.tar.zst" "$STAGE"
 download_and_verify "$LLVM_TAG"     "${LLVM_TAG}-${HOST}.tar.zst"     "$STAGE"
 download_and_verify "$MUSL_TAG"     "${MUSL_TAG}-wasm64.tar.zst"      "$STAGE"
+download_and_verify "$LIBCXX_TAG"   "${LIBCXX_TAG}-wasm64.tar.zst"    "$STAGE"
 download_and_verify "$RUSTC_TAG"    "${RUSTC_TAG}-${HOST}.tar.zst"    "$STAGE/rustc"
 
 # Place wasmos-postlink beside clang so Clang locates it via GetProgramPath
 cp "$STAGE/bin/wasmos-postlink" "$STAGE/llvm/bin/wasmos-postlink"
 chmod +x "$STAGE/llvm/bin/wasmos-postlink"
+
+# Ensure rust-objcopy exists in rustc host bin dir (required on macOS for host build scripts)
+case "$HOST" in
+    darwin-arm64) HOST_TRIPLE="aarch64-apple-darwin" ;;
+    linux-amd64)  HOST_TRIPLE="x86_64-unknown-linux-gnu" ;;
+    linux-arm64)  HOST_TRIPLE="aarch64-unknown-linux-gnu" ;;
+    *)            HOST_TRIPLE="" ;;
+esac
+if [ -n "$HOST_TRIPLE" ] && [ ! -f "$STAGE/rustc/lib/rustlib/$HOST_TRIPLE/bin/rust-objcopy" ]; then
+    mkdir -p "$STAGE/rustc/lib/rustlib/$HOST_TRIPLE/bin"
+    cp "$STAGE/llvm/bin/llvm-objcopy" "$STAGE/rustc/lib/rustlib/$HOST_TRIPLE/bin/rust-objcopy"
+    chmod +x "$STAGE/rustc/lib/rustlib/$HOST_TRIPLE/bin/rust-objcopy"
+fi
 
 # Place compiler-rt builtins in Clang's resource directory
 RES_DIR="$("$STAGE/llvm/bin/clang" --target=wasm64-submilli-linux-musl -print-resource-dir)"

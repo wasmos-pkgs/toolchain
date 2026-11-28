@@ -15,7 +15,7 @@ on:
         type: string
         default: "all"
       hosts:
-        description: "Comma-separated hosts (linux-amd64,linux-arm64,darwin-arm64,windows-amd64) or 'all'"
+        description: "Comma-separated hosts (linux-amd64,linux-arm64,darwin-arm64,windows-amd64,linux-wasm64) or 'all'"
         type: string
         default: "all"
       expand_deps:
@@ -46,7 +46,10 @@ jobs:
       postlink_matrix: ${{ steps.plan.outputs.postlink_matrix }}
       llvm_matrix: ${{ steps.plan.outputs.llvm_matrix }}
       musl_matrix: ${{ steps.plan.outputs.musl_matrix }}
+      libcxx_matrix: ${{ steps.plan.outputs.libcxx_matrix }}
       rustc_matrix: ${{ steps.plan.outputs.rustc_matrix }}
+      postlink_wasm64_matrix: ${{ steps.plan.outputs.postlink_wasm64_matrix }}
+      llvm_wasm64_matrix: ${{ steps.plan.outputs.llvm_wasm64_matrix }}
       releases: ${{ steps.plan.outputs.releases }}
       should_push: ${{ steps.mode.outputs.should_push }}
     steps:
@@ -240,6 +243,51 @@ jobs:
           path: dist/*.tar.zst
           retention-days: 2
 
+  libcxx:
+    needs: [plan, postlink, llvm, musl]
+    if: always() && needs.plan.outputs.libcxx_matrix != '[]' && (needs.postlink.result == 'success' || needs.postlink.result == 'skipped') && (needs.llvm.result == 'success' || needs.llvm.result == 'skipped') && (needs.musl.result == 'success' || needs.musl.result == 'skipped')
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.plan.outputs.libcxx_matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install host tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake ninja-build zstd git python3
+
+      - name: Download postlink & llvm artifacts for linux-amd64
+        if: needs.postlink.result == 'success' || needs.llvm.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          pattern: "*-linux-amd64"
+          path: deps-dist
+          merge-multiple: true
+
+      - name: Download musl wasm64 artifact
+        if: needs.musl.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          pattern: "musl-*-wasm64"
+          path: deps-dist
+          merge-multiple: true
+
+      - name: Build ${{ matrix.tool }} (wasm64)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          DEPS_FLAG=""
+          if [[ -d deps-dist ]]; then DEPS_FLAG="--deps-dir deps-dist"; fi
+          python3 "${{ matrix.tool }}/build.py" --dist-dir dist $DEPS_FLAG
+
+      - name: Upload libcxx artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: libcxx-${{ matrix.tag }}-wasm64
+          path: dist/*.tar.zst
+          retention-days: 2
+
   rustc:
     needs: [plan, postlink, llvm, musl]
     if: always() && needs.plan.outputs.rustc_matrix != '[]' && (needs.postlink.result == 'success' || needs.postlink.result == 'skipped') && (needs.llvm.result == 'success' || needs.llvm.result == 'skipped') && (needs.musl.result == 'success' || needs.musl.result == 'skipped')
@@ -323,13 +371,127 @@ jobs:
           path: dist/*.tar.zst
           retention-days: 2
 
-  publish-releases:
+  postlink-wasm64:
     needs: [plan, postlink, llvm, musl, rustc]
+    if: always() && needs.plan.outputs.postlink_wasm64_matrix != '[]' && (needs.postlink.result == 'success' || needs.postlink.result == 'skipped') && (needs.llvm.result == 'success' || needs.llvm.result == 'skipped') && (needs.musl.result == 'success' || needs.musl.result == 'skipped') && (needs.rustc.result == 'success' || needs.rustc.result == 'skipped')
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.plan.outputs.postlink_wasm64_matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install host tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends zstd python3
+
+      - name: Download linux-amd64 stage-1 toolchain artifacts
+        if: needs.postlink.result == 'success' || needs.llvm.result == 'success' || needs.rustc.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          pattern: "*-linux-amd64"
+          path: deps-dist
+          merge-multiple: true
+
+      - name: Download musl wasm64 artifact
+        if: needs.musl.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          pattern: "musl-*-wasm64"
+          path: deps-dist
+          merge-multiple: true
+
+      - name: Build ${{ matrix.tool }} (linux-wasm64)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          DEPS_FLAG=""
+          if [[ -d deps-dist ]]; then DEPS_FLAG="--deps-dir deps-dist"; fi
+          python3 "${{ matrix.tool }}/build.py" --target-host linux-wasm64 --dist-dir dist $DEPS_FLAG
+
+      - name: Upload postlink (linux-wasm64) artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: postlink-${{ matrix.tag }}-linux-wasm64
+          path: dist/*.tar.zst
+          retention-days: 2
+
+  llvm-wasm64:
+    needs: [plan, postlink, llvm, musl, libcxx]
+    if: always() && needs.plan.outputs.llvm_wasm64_matrix != '[]' && (needs.postlink.result == 'success' || needs.postlink.result == 'skipped') && (needs.llvm.result == 'success' || needs.llvm.result == 'skipped') && (needs.musl.result == 'success' || needs.musl.result == 'skipped') && (needs.libcxx.result == 'success' || needs.libcxx.result == 'skipped')
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.plan.outputs.llvm_wasm64_matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install host build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build ccache lld zstd git python3
+
+      - name: Restore ccache (linux-wasm64)
+        id: ccache-restore
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: llvm-ccache-linux-wasm64-${{ hashFiles(format('{0}/**', matrix.tool)) }}-${{ github.run_id }}
+          restore-keys: |
+            llvm-ccache-linux-wasm64-${{ hashFiles(format('{0}/**', matrix.tool)) }}-
+            llvm-ccache-linux-wasm64-
+
+      - name: Download linux-amd64 stage-1 toolchain artifacts
+        if: needs.postlink.result == 'success' || needs.llvm.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          pattern: "*-linux-amd64"
+          path: deps-dist
+          merge-multiple: true
+
+      - name: Download wasm64 sysroot artifacts (musl + libcxx)
+        if: needs.musl.result == 'success' || needs.libcxx.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          pattern: "*-wasm64"
+          path: deps-dist
+          merge-multiple: true
+
+      - name: Build ${{ matrix.tool }} (linux-wasm64)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CCACHE_DIR: ${{ github.workspace }}/.ccache
+          CCACHE_MAXSIZE: 4G
+        run: |
+          ccache --zero-stats
+          DEPS_FLAG=""
+          if [[ -d deps-dist ]]; then DEPS_FLAG="--deps-dir deps-dist"; fi
+          python3 "${{ matrix.tool }}/build.py" --target-host linux-wasm64 --dist-dir dist $DEPS_FLAG
+          ccache --show-stats
+
+      - name: Save ccache (linux-wasm64)
+        if: success()
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: llvm-ccache-linux-wasm64-${{ hashFiles(format('{0}/**', matrix.tool)) }}-${{ github.run_id }}
+
+      - name: Upload LLVM (linux-wasm64) artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: llvm-${{ matrix.tag }}-linux-wasm64
+          path: dist/*.tar.zst
+          retention-days: 2
+
+  publish-releases:
+    needs: [plan, postlink, llvm, musl, libcxx, rustc, postlink-wasm64, llvm-wasm64]
     if: |
       always() &&
       needs.plan.outputs.should_push == 'true' &&
       needs.plan.outputs.releases != '[]' &&
-      (needs.postlink.result == 'success' || needs.llvm.result == 'success' || needs.musl.result == 'success' || needs.rustc.result == 'success')
+      (needs.postlink.result == 'success' || needs.llvm.result == 'success' || needs.musl.result == 'success' || needs.libcxx.result == 'success' || needs.rustc.result == 'success' || needs.postlink-wasm64.result == 'success' || needs.llvm-wasm64.result == 'success')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -347,8 +509,11 @@ jobs:
         env:
           RELEASES_JSON: ${{ needs.plan.outputs.releases }}
           RES_POSTLINK: ${{ needs.postlink.result }}
+          RES_POSTLINK_WASM64: ${{ needs.postlink-wasm64.result }}
           RES_LLVM: ${{ needs.llvm.result }}
+          RES_LLVM_WASM64: ${{ needs.llvm-wasm64.result }}
           RES_MUSL: ${{ needs.musl.result }}
+          RES_LIBCXX: ${{ needs.libcxx.result }}
           RES_RUSTC: ${{ needs.rustc.result }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}

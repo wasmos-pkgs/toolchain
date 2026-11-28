@@ -307,6 +307,15 @@ crt-static = true
         ignore=shutil.ignore_patterns("rustc-src", "src", "*.pdb"),
     )
 
+    # Also place rust-objcopy in lib/rustlib/<host>/bin (needed on macOS for host build scripts when llvm-tools=false)
+    llvm_objcopy = tc_prefix / "llvm/bin" / f"llvm-objcopy{sfx}"
+    if llvm_objcopy.is_file():
+        rust_objcopy_dst = pkg_stage / "lib/rustlib" / host_triple / "bin" / f"rust-objcopy{sfx}"
+        rust_objcopy_dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(llvm_objcopy, rust_objcopy_dst)
+        if not common.is_windows():
+            rust_objcopy_dst.chmod(0o755)
+
     bundled_cargo = bundle_official_cargo(
         str(cfg["upstream_version"]),
         host_triple,

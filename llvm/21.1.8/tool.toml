@@ -5,5 +5,5 @@ submilli_version = "0.1"
 description = "Patched LLVM 21.1.8 (clang, lld/wasm-ld, binutils, and dev headers/libs) for wasm64-submilli-linux-musl"
 upstream_repo = "https://github.com/llvm/llvm-project.git"
 upstream_tag = "llvmorg-21.1.8"
-hosts = ["linux-amd64", "linux-arm64", "darwin-arm64", "windows-amd64"]
+hosts = ["linux-amd64", "linux-arm64", "darwin-arm64", "windows-amd64", "linux-wasm64"]
 deps = []

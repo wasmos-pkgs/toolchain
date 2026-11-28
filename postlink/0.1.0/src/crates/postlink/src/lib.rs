@@ -1481,12 +1481,25 @@ fn memarg_64(offset: u64, align: u32) -> MemArg {
 
 type SavedEntry = (u32, ValType, u64);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct BorrowedLocal {
+    idx: u32,
+    ty: ValType,
+    saved: bool,
+}
+
+fn local_indices(locs: &[BorrowedLocal]) -> Vec<u32> {
+    locs.iter().map(|l| l.idx).collect()
+}
+
 struct FuncEmitter<'m> {
     func_results: Vec<ValType>,
     kb_mode: KbMode,
     next_local: u32,
     added_locals: Vec<EncValType>,
     saved_locals: Vec<(u32, ValType)>,
+    free_saved: Vec<(ValType, Vec<u32>)>,
+    free_scratch: Vec<(ValType, Vec<u32>)>,
     rewind_site_local: u32,
     unwind_site_local: u32,
     kb_addr_local: u32,
@@ -1518,6 +1531,8 @@ impl<'m> FuncEmitter<'m> {
             next_local,
             added_locals: Vec::new(),
             saved_locals,
+            free_saved: Vec::new(),
+            free_scratch: Vec::new(),
             rewind_site_local: 0,
             unwind_site_local: 0,
             kb_addr_local: 0,
@@ -1542,35 +1557,63 @@ impl<'m> FuncEmitter<'m> {
         Ok(idx)
     }
 
-    fn alloc_bridge_locals(
+    fn borrow_local(&mut self, ty: ValType, saved: bool) -> Result<BorrowedLocal, PostlinkError> {
+        if saved && !is_savable_scalar(ty) {
+            return Err(PostlinkError::UnsupportedForkConstruct(
+                "non-scalar reference value live on operand stack across fork call".into(),
+            ));
+        }
+        let pool = if saved {
+            &mut self.free_saved
+        } else {
+            &mut self.free_scratch
+        };
+        for (entry_ty, free_list) in pool.iter_mut() {
+            if *entry_ty == ty {
+                if let Some(idx) = free_list.pop() {
+                    return Ok(BorrowedLocal { idx, ty, saved });
+                }
+                break;
+            }
+        }
+        let idx = self.alloc_temp_local(ty)?;
+        if saved {
+            self.saved_locals.push((idx, ty));
+        }
+        Ok(BorrowedLocal { idx, ty, saved })
+    }
+
+    fn borrow_locals(
         &mut self,
         tys: &[ValType],
-        must_survive_fork: bool,
-    ) -> Result<Vec<u32>, PostlinkError> {
+        saved: bool,
+    ) -> Result<Vec<BorrowedLocal>, PostlinkError> {
         let mut out = Vec::with_capacity(tys.len());
         for &ty in tys {
-            if is_savable_scalar(ty) {
-                let idx = self.alloc_temp_local(ty)?;
-                self.saved_locals.push((idx, ty));
-                out.push(idx);
-            } else if !must_survive_fork {
-                let idx = self.alloc_temp_local(ty)?;
-                out.push(idx);
-            } else {
-                return Err(PostlinkError::UnsupportedForkConstruct(
-                    "non-scalar reference value live on operand stack across fork call".into(),
-                ));
-            }
+            out.push(self.borrow_local(ty, saved)?);
         }
         Ok(out)
     }
 
-    fn alloc_temp_locals(&mut self, tys: &[ValType]) -> Result<Vec<u32>, PostlinkError> {
-        let mut out = Vec::with_capacity(tys.len());
-        for &ty in tys {
-            out.push(self.alloc_temp_local(ty)?);
+    fn release_local(&mut self, loc: BorrowedLocal) {
+        let pool = if loc.saved {
+            &mut self.free_saved
+        } else {
+            &mut self.free_scratch
+        };
+        for (entry_ty, free_list) in pool.iter_mut() {
+            if *entry_ty == loc.ty {
+                free_list.push(loc.idx);
+                return;
+            }
         }
-        Ok(out)
+        pool.push((loc.ty, vec![loc.idx]));
+    }
+
+    fn release_locals(&mut self, locs: &[BorrowedLocal]) {
+        for &loc in locs.iter().rev() {
+            self.release_local(loc);
+        }
     }
 
     fn remap_depth(&self, orig_depth: u32) -> Result<u32, PostlinkError> {
@@ -1971,8 +2014,18 @@ impl<'m> FuncEmitter<'m> {
         self.emit_unwind_epilogue(frame_bytes, &entries, &mut instrs)?;
         instrs.push(Instruction::End); // end function
 
-        let local_decls: Vec<(u32, EncValType)> =
-            self.added_locals.iter().map(|&ty| (1, ty)).collect();
+        let mut local_decls: Vec<(u32, EncValType)> = Vec::new();
+        for &ty in &self.added_locals {
+            if let Some((count, prev_ty)) = local_decls.last_mut() {
+                if *prev_ty == ty {
+                    *count = count
+                        .checked_add(1)
+                        .ok_or(PostlinkError::InvalidIndex("local decl count"))?;
+                    continue;
+                }
+            }
+            local_decls.push((1, ty));
+        }
         let mut func = Function::new(local_decls);
         for inst in &instrs {
             func.instruction(inst);
@@ -1986,26 +2039,28 @@ impl<'m> FuncEmitter<'m> {
         scope_params: &[ValType],
         scope_end_polymorphic: bool,
     ) -> Result<PlannedScope<'m>, PostlinkError> {
-        let param_locals = self.alloc_bridge_locals(scope_params, false)?;
+        let param_locals = self.borrow_locals(scope_params, false)?;
+        let param_indices = local_indices(&param_locals);
         let mut segments = Vec::new();
         let mut cur_prefix = Vec::new();
-        let mut cur_in_locals = param_locals.clone();
+        let mut cur_in_locals = param_locals;
 
         for node in nodes {
             if node.fork_range().is_some() {
+                let prefix_in_indices = local_indices(&cur_in_locals);
+                self.release_locals(&cur_in_locals);
+
                 let before_tys = node.in_stack();
-                let before_locals = self.alloc_bridge_locals(before_tys, true)?;
+                let after_tys = node.out_stack();
+                let (before_indices, fork_step, after_locals) =
+                    self.plan_fork_node(node, before_tys, after_tys)?;
                 let prefix_ends_poly = prefix_is_polymorphic(&cur_prefix);
                 segments.push(PlannedStep::Prefix {
                     nodes: std::mem::take(&mut cur_prefix),
-                    in_locals: cur_in_locals,
-                    out_locals: before_locals.clone(),
+                    in_locals: prefix_in_indices,
+                    out_locals: before_indices,
                     ends_polymorphic: prefix_ends_poly,
                 });
-
-                let after_tys = node.out_stack();
-                let (fork_step, after_locals) =
-                    self.plan_fork_node(node, &before_locals, after_tys)?;
                 segments.push(fork_step);
                 cur_in_locals = after_locals;
             } else {
@@ -2013,12 +2068,15 @@ impl<'m> FuncEmitter<'m> {
             }
         }
 
+        let suffix_in_indices = local_indices(&cur_in_locals);
+        self.release_locals(&cur_in_locals);
+
         let _ = scope_end_polymorphic;
         Ok(PlannedScope {
-            param_locals,
+            param_locals: param_indices,
             steps: segments,
             suffix: cur_prefix,
-            suffix_in_locals: cur_in_locals,
+            suffix_in_locals: suffix_in_indices,
         })
     }
 
@@ -2026,9 +2084,9 @@ impl<'m> FuncEmitter<'m> {
     fn plan_fork_node(
         &mut self,
         node: &AstNode<'m>,
-        before_locals: &[u32],
+        before_tys: &[ValType],
         after_tys: &[ValType],
-    ) -> Result<(PlannedStep<'m>, Vec<u32>), PostlinkError> {
+    ) -> Result<(Vec<u32>, PlannedStep<'m>, Vec<BorrowedLocal>), PostlinkError> {
         match node {
             AstNode::Instr {
                 op,
@@ -2043,28 +2101,51 @@ impl<'m> FuncEmitter<'m> {
                     .len()
                     .checked_add(extra_idx)
                     .ok_or(PostlinkError::InvalidIndex("call consumed"))?;
-                let below_len = before_locals
+                let below_len = before_tys
                     .len()
                     .checked_sub(consumed)
                     .ok_or(PostlinkError::InvalidIndex("call below_len"))?;
-                let below_locals = before_locals
+                let below_tys = before_tys
                     .get(..below_len)
-                    .ok_or(PostlinkError::InvalidIndex("below slice"))?
-                    .to_vec();
-                let arg_locals = before_locals
-                    .get(below_len..)
-                    .ok_or(PostlinkError::InvalidIndex("arg slice"))?
-                    .to_vec();
-                let ret_saved = self.alloc_bridge_locals(call_results, false)?;
+                    .ok_or(PostlinkError::InvalidIndex("below slice"))?;
+                let param_end = below_len
+                    .checked_add(call_params.len())
+                    .ok_or(PostlinkError::InvalidIndex("param end"))?;
+                let param_tys = before_tys
+                    .get(below_len..param_end)
+                    .ok_or(PostlinkError::InvalidIndex("arg slice"))?;
+                let table_idx_tys = before_tys
+                    .get(param_end..)
+                    .ok_or(PostlinkError::InvalidIndex("table idx slice"))?;
+
+                // Values below the call survive across unwind/rewind; the call_indirect
+                // table index must also survive so rewind dispatches to the same callee.
+                // Direct/indirect call parameters are overwritten by the rewinding callee's
+                // prologue (or ignored by the fork trampoline), so they use scratch locals.
+                let below_locals = self.borrow_locals(below_tys, true)?;
+                let param_locals = self.borrow_locals(param_tys, false)?;
+                let table_idx_locals = self.borrow_locals(table_idx_tys, true)?;
+
+                let mut before_indices = local_indices(&below_locals);
+                let mut arg_indices = local_indices(&param_locals);
+                arg_indices.extend(local_indices(&table_idx_locals));
+                before_indices.extend_from_slice(&arg_indices);
+
+                self.release_locals(&table_idx_locals);
+                self.release_locals(&param_locals);
+
+                let ret_locals = self.borrow_locals(call_results, false)?;
+                let ret_indices = local_indices(&ret_locals);
                 let mut after_locals = below_locals;
-                after_locals.extend_from_slice(&ret_saved);
+                after_locals.extend(ret_locals);
                 debug_assert_eq!(after_locals.len(), after_tys.len());
                 Ok((
+                    before_indices,
                     PlannedStep::ForkCall {
                         op: op.clone(),
                         site_id: *site_id,
-                        arg_locals,
-                        ret_locals: ret_saved,
+                        arg_locals: arg_indices,
+                        ret_locals: ret_indices,
                     },
                     after_locals,
                 ))
@@ -2078,23 +2159,30 @@ impl<'m> FuncEmitter<'m> {
                 body_end_polymorphic,
                 ..
             } => {
-                let below_len = before_locals
+                let below_len = before_tys
                     .len()
                     .checked_sub(params.len())
                     .ok_or(PostlinkError::InvalidIndex("block below"))?;
-                let below_locals = before_locals
+                let below_tys = before_tys
                     .get(..below_len)
-                    .ok_or(PostlinkError::InvalidIndex("block below slice"))?
-                    .to_vec();
-                let block_in_locals = before_locals
+                    .ok_or(PostlinkError::InvalidIndex("block below slice"))?;
+                let block_in_tys = before_tys
                     .get(below_len..)
-                    .ok_or(PostlinkError::InvalidIndex("block in slice"))?
-                    .to_vec();
+                    .ok_or(PostlinkError::InvalidIndex("block in slice"))?;
+                let below_locals = self.borrow_locals(below_tys, true)?;
+                let block_in_locals = self.borrow_locals(block_in_tys, false)?;
+                let block_in_indices = local_indices(&block_in_locals);
+                let mut before_indices = local_indices(&below_locals);
+                before_indices.extend_from_slice(&block_in_indices);
+                self.release_locals(&block_in_locals);
+
                 let inner = self.plan_scope(body, params, *body_end_polymorphic)?;
-                let res_locals = self.alloc_bridge_locals(results, false)?;
+                let res_locals = self.borrow_locals(results, false)?;
+                let res_indices = local_indices(&res_locals);
                 let mut after_locals = below_locals;
-                after_locals.extend_from_slice(&res_locals);
+                after_locals.extend(res_locals);
                 Ok((
+                    before_indices,
                     PlannedStep::ForkBlock {
                         kind: CompositeKind::Block,
                         blockty: *blockty,
@@ -2102,8 +2190,8 @@ impl<'m> FuncEmitter<'m> {
                         lo: *lo,
                         hi: *hi,
                         params: params.clone(),
-                        block_in_locals,
-                        res_locals,
+                        block_in_locals: block_in_indices,
+                        res_locals: res_indices,
                         inner,
                     },
                     after_locals,
@@ -2118,23 +2206,30 @@ impl<'m> FuncEmitter<'m> {
                 body_end_polymorphic,
                 ..
             } => {
-                let below_len = before_locals
+                let below_len = before_tys
                     .len()
                     .checked_sub(params.len())
                     .ok_or(PostlinkError::InvalidIndex("loop below"))?;
-                let below_locals = before_locals
+                let below_tys = before_tys
                     .get(..below_len)
-                    .ok_or(PostlinkError::InvalidIndex("loop below slice"))?
-                    .to_vec();
-                let block_in_locals = before_locals
+                    .ok_or(PostlinkError::InvalidIndex("loop below slice"))?;
+                let block_in_tys = before_tys
                     .get(below_len..)
-                    .ok_or(PostlinkError::InvalidIndex("loop in slice"))?
-                    .to_vec();
+                    .ok_or(PostlinkError::InvalidIndex("loop in slice"))?;
+                let below_locals = self.borrow_locals(below_tys, true)?;
+                let block_in_locals = self.borrow_locals(block_in_tys, false)?;
+                let block_in_indices = local_indices(&block_in_locals);
+                let mut before_indices = local_indices(&below_locals);
+                before_indices.extend_from_slice(&block_in_indices);
+                self.release_locals(&block_in_locals);
+
                 let inner = self.plan_scope(body, params, *body_end_polymorphic)?;
-                let res_locals = self.alloc_bridge_locals(results, false)?;
+                let res_locals = self.borrow_locals(results, false)?;
+                let res_indices = local_indices(&res_locals);
                 let mut after_locals = below_locals;
-                after_locals.extend_from_slice(&res_locals);
+                after_locals.extend(res_locals);
                 Ok((
+                    before_indices,
                     PlannedStep::ForkBlock {
                         kind: CompositeKind::Loop,
                         blockty: *blockty,
@@ -2142,8 +2237,8 @@ impl<'m> FuncEmitter<'m> {
                         lo: *lo,
                         hi: *hi,
                         params: params.clone(),
-                        block_in_locals,
-                        res_locals,
+                        block_in_locals: block_in_indices,
+                        res_locals: res_indices,
                         inner,
                     },
                     after_locals,
@@ -2159,23 +2254,30 @@ impl<'m> FuncEmitter<'m> {
                 body_end_polymorphic,
                 ..
             } => {
-                let below_len = before_locals
+                let below_len = before_tys
                     .len()
                     .checked_sub(params.len())
                     .ok_or(PostlinkError::InvalidIndex("try_table below"))?;
-                let below_locals = before_locals
+                let below_tys = before_tys
                     .get(..below_len)
-                    .ok_or(PostlinkError::InvalidIndex("try_table below slice"))?
-                    .to_vec();
-                let block_in_locals = before_locals
+                    .ok_or(PostlinkError::InvalidIndex("try_table below slice"))?;
+                let block_in_tys = before_tys
                     .get(below_len..)
-                    .ok_or(PostlinkError::InvalidIndex("try_table in slice"))?
-                    .to_vec();
+                    .ok_or(PostlinkError::InvalidIndex("try_table in slice"))?;
+                let below_locals = self.borrow_locals(below_tys, true)?;
+                let block_in_locals = self.borrow_locals(block_in_tys, false)?;
+                let block_in_indices = local_indices(&block_in_locals);
+                let mut before_indices = local_indices(&below_locals);
+                before_indices.extend_from_slice(&block_in_indices);
+                self.release_locals(&block_in_locals);
+
                 let inner = self.plan_scope(body, params, *body_end_polymorphic)?;
-                let res_locals = self.alloc_bridge_locals(results, false)?;
+                let res_locals = self.borrow_locals(results, false)?;
+                let res_indices = local_indices(&res_locals);
                 let mut after_locals = below_locals;
-                after_locals.extend_from_slice(&res_locals);
+                after_locals.extend(res_locals);
                 Ok((
+                    before_indices,
                     PlannedStep::ForkBlock {
                         kind: CompositeKind::TryTable,
                         blockty: *blockty,
@@ -2183,8 +2285,8 @@ impl<'m> FuncEmitter<'m> {
                         lo: *lo,
                         hi: *hi,
                         params: params.clone(),
-                        block_in_locals,
-                        res_locals,
+                        block_in_locals: block_in_indices,
+                        res_locals: res_indices,
                         inner,
                     },
                     after_locals,
@@ -2208,25 +2310,34 @@ impl<'m> FuncEmitter<'m> {
                     .len()
                     .checked_add(1)
                     .ok_or(PostlinkError::InvalidIndex("if consumed"))?;
-                let below_len = before_locals
+                let below_len = before_tys
                     .len()
                     .checked_sub(consumed)
                     .ok_or(PostlinkError::InvalidIndex("if below"))?;
-                let below_locals = before_locals
-                    .get(..below_len)
-                    .ok_or(PostlinkError::InvalidIndex("if below slice"))?
-                    .to_vec();
-                let cond_idx = before_locals
+                let cond_idx = before_tys
                     .len()
                     .checked_sub(1)
                     .ok_or(PostlinkError::InvalidIndex("if cond"))?;
-                let cond_local = *before_locals
-                    .get(cond_idx)
-                    .ok_or(PostlinkError::InvalidIndex("if cond local"))?;
-                let block_in_locals = before_locals
+                let below_tys = before_tys
+                    .get(..below_len)
+                    .ok_or(PostlinkError::InvalidIndex("if below slice"))?;
+                let block_in_tys = before_tys
                     .get(below_len..cond_idx)
-                    .ok_or(PostlinkError::InvalidIndex("if params slice"))?
-                    .to_vec();
+                    .ok_or(PostlinkError::InvalidIndex("if params slice"))?;
+                let cond_ty = *before_tys
+                    .get(cond_idx)
+                    .ok_or(PostlinkError::InvalidIndex("if cond ty"))?;
+
+                let below_locals = self.borrow_locals(below_tys, true)?;
+                let block_in_locals = self.borrow_locals(block_in_tys, false)?;
+                let cond_local = self.borrow_local(cond_ty, false)?;
+                let block_in_indices = local_indices(&block_in_locals);
+                let cond_index = cond_local.idx;
+                let mut before_indices = local_indices(&below_locals);
+                before_indices.extend_from_slice(&block_in_indices);
+                before_indices.push(cond_index);
+                self.release_local(cond_local);
+                self.release_locals(&block_in_locals);
 
                 let then_plan = if then_range.is_some() {
                     IfBranchPlan::Fork(self.plan_scope(then_body, params, *then_end_polymorphic)?)
@@ -2239,11 +2350,12 @@ impl<'m> FuncEmitter<'m> {
                     IfBranchPlan::Plain(else_body.clone())
                 };
 
-                let res_locals = self.alloc_bridge_locals(results, false)?;
+                let res_locals = self.borrow_locals(results, false)?;
+                let res_indices = local_indices(&res_locals);
                 let mut after_locals = below_locals;
-                after_locals.extend_from_slice(&res_locals);
-                let _ = self.alloc_temp_locals(&[]);
+                after_locals.extend(res_locals);
                 Ok((
+                    before_indices,
                     PlannedStep::ForkIf {
                         blockty: *blockty,
                         has_else: *has_else,
@@ -2251,9 +2363,9 @@ impl<'m> FuncEmitter<'m> {
                         hi: *hi,
                         then_range: *then_range,
                         params: params.clone(),
-                        block_in_locals,
-                        cond_local,
-                        res_locals,
+                        block_in_locals: block_in_indices,
+                        cond_local: cond_index,
+                        res_locals: res_indices,
                         then_plan,
                         else_plan,
                     },

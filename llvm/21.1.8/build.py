@@ -13,6 +13,7 @@ import json
 import os
 import pathlib
 import shutil
+import subprocess
 import sys
 
 TOOL_DIR = pathlib.Path(__file__).resolve().parent
@@ -23,11 +24,54 @@ import common  # noqa: E402
 TRIPLE = common.TRIPLE
 
 
-def create_relocatable_wrappers(prefix: pathlib.Path) -> None:
+def assemble_stage1_toolchain(
+    work: pathlib.Path,
+    deps_dir: pathlib.Path | None,
+) -> pathlib.Path:
+    hid = common.host_id()
+    tc_prefix = work / f"tc-{hid}"
+    if tc_prefix.exists():
+        shutil.rmtree(tc_prefix)
+    tc_prefix.mkdir(parents=True, exist_ok=True)
+
+    for kind in ("postlink", "llvm", "musl", "libcxx"):
+        dirs = sorted((REPO_ROOT / kind).glob("*/tool.toml"))
+        if not dirs:
+            raise SystemExit(f"Missing {kind}/*/tool.toml")
+        dep_cfg = common.load_tool_toml(dirs[-1].parent)
+        dep_tag = common.release_tag(dep_cfg)
+        suffix = "wasm64" if kind in ("musl", "libcxx") else hid
+        common.fetch_tool_artifact(
+            dep_tag,
+            f"{dep_tag}-{suffix}.tar.zst",
+            tc_prefix,
+            local_dir=deps_dir,
+        )
+
+    postlink_src = tc_prefix / "bin/wasmos-postlink"
+    postlink_dst = tc_prefix / "llvm/bin/wasmos-postlink"
+    if postlink_src.is_file():
+        shutil.copy2(postlink_src, postlink_dst)
+        postlink_dst.chmod(0o755)
+    builtins_a = tc_prefix / "sysroot/lib/libclang_rt.builtins-wasm64.a"
+    res_dir = subprocess.check_output(
+        [str(tc_prefix / "llvm/bin/clang"), f"--target={TRIPLE}", "-print-resource-dir"],
+        text=True,
+    ).strip()
+    for dst in (
+        pathlib.Path(res_dir) / "lib/linux/libclang_rt.builtins-wasm64.a",
+        pathlib.Path(res_dir) / "lib/wasm64-unknown-linux-musl/libclang_rt.builtins.a",
+    ):
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(builtins_a, dst)
+    return tc_prefix
+
+
+def create_relocatable_wrappers(prefix: pathlib.Path, target_is_windows: bool) -> None:
     bin_dir = prefix / "bin"
     bin_dir.mkdir(parents=True, exist_ok=True)
 
-    if common.is_windows():
+    if target_is_windows:
         def write_cmd(path: pathlib.Path, content: str) -> None:
             path.write_text(content.replace("\n", "\r\n"), encoding="utf-8")
 
@@ -114,93 +158,205 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--dist-dir", type=pathlib.Path, default=REPO_ROOT / "dist")
     parser.add_argument("--work-dir", type=pathlib.Path, default=REPO_ROOT / "build/llvm")
+    parser.add_argument("--deps-dir", type=pathlib.Path, default=None)
+    parser.add_argument("--toolchain", type=pathlib.Path, default=None)
+    parser.add_argument("--target-host", default="", help="Target host id (defaults to current host; supports 'linux-wasm64')")
     parser.add_argument("--jobs", type=int, default=os.cpu_count() or 4)
     args = parser.parse_args()
 
     cfg = common.load_tool_toml(TOOL_DIR)
     tag = common.release_tag(cfg)
-    hid = common.host_id()
-    sfx = common.exe_suffix()
+    build_hid = common.host_id()
+    target_host = args.target_host or build_hid
+    is_wasm64 = target_host == "linux-wasm64"
+    target_is_windows = (not is_wasm64) and common.is_windows()
+    sfx = ".exe" if target_is_windows else ""
 
     work = args.work_dir.resolve()
     llvm_src = work / "src"
     common.git_clone_tag(str(cfg["upstream_repo"]), str(cfg["upstream_tag"]), llvm_src)
     common.apply_patch_idempotent(llvm_src, TOOL_DIR / f"llvm-{cfg['upstream_version']}-submilli.patch")
 
-    # Include host native arch alongside WebAssembly so rustc can compile host proc-macros/build scripts.
-    host_llvm_target = "AArch64" if hid.endswith("arm64") else "X86"
-    llvm_targets = f"WebAssembly;{host_llvm_target}"
+    generator = "Ninja" if shutil.which("ninja") else "Unix Makefiles"
 
-    llvm_build = work / f"build-{hid}"
-    dev_prefix = work / f"dev-{hid}"
-    runtime_prefix = work / f"runtime-{hid}"
+    llvm_build = work / f"build-{target_host}"
+    dev_prefix = work / f"dev-{target_host}"
+    runtime_prefix = work / f"runtime-{target_host}"
     for d in (dev_prefix, runtime_prefix):
         if d.exists():
             shutil.rmtree(d)
     llvm_build.mkdir(parents=True, exist_ok=True)
 
-    generator = "Ninja" if shutil.which("ninja") else "Unix Makefiles"
-    cmake_args = [
-        "cmake",
-        "-G", generator,
-        "-S", str(llvm_src / "llvm"),
-        "-B", str(llvm_build),
-        "-DCMAKE_BUILD_TYPE=Release",
-        f"-DCMAKE_INSTALL_PREFIX={dev_prefix}",
-        "-DLLVM_ENABLE_PROJECTS=clang;lld",
-        f"-DLLVM_TARGETS_TO_BUILD={llvm_targets}",
-        "-DLLVM_ENABLE_ASSERTIONS=OFF",
-        "-DLLVM_INCLUDE_TESTS=OFF",
-        "-DLLVM_INCLUDE_BENCHMARKS=OFF",
-        "-DLLVM_INCLUDE_EXAMPLES=OFF",
-        "-DLLVM_INCLUDE_DOCS=OFF",
-        "-DCLANG_INCLUDE_TESTS=OFF",
-        "-DCLANG_INCLUDE_DOCS=OFF",
-        "-DLLVM_ENABLE_TERMINFO=OFF",
-        "-DLLVM_ENABLE_ZLIB=OFF",
-        "-DLLVM_ENABLE_ZSTD=OFF",
-        "-DLLVM_ENABLE_LIBXML2=OFF",
-        "-DLLVM_BUILD_UTILS=ON",
-        "-DLLVM_INSTALL_UTILS=ON",
-    ]
-    if common.is_windows():
-        if shutil.which("sccache"):
-            cmake_args.extend([
-                "-DCMAKE_C_COMPILER_LAUNCHER=sccache",
-                "-DCMAKE_CXX_COMPILER_LAUNCHER=sccache",
-            ])
-        elif shutil.which("ccache"):
-            cmake_args.append("-DLLVM_CCACHE_BUILD=ON")
-    else:
+    tc_prefix: pathlib.Path | None = None
+    if is_wasm64:
+        tc_prefix = (
+            args.toolchain.resolve()
+            if args.toolchain is not None
+            else assemble_stage1_toolchain(work, args.deps_dir)
+        )
+        # 1. Build native host TableGen binaries (llvm-tblgen, clang-tblgen)
+        native_build = work / f"native-tblgen-{build_hid}"
+        native_build.mkdir(parents=True, exist_ok=True)
+        native_cmake = [
+            "cmake",
+            "-G", generator,
+            "-S", str(llvm_src / "llvm"),
+            "-B", str(native_build),
+            "-DCMAKE_BUILD_TYPE=Release",
+            "-DLLVM_ENABLE_PROJECTS=clang",
+            "-DLLVM_TARGETS_TO_BUILD=WebAssembly",
+            "-DLLVM_ENABLE_ASSERTIONS=OFF",
+            "-DLLVM_INCLUDE_TESTS=OFF",
+            "-DLLVM_INCLUDE_BENCHMARKS=OFF",
+            "-DLLVM_INCLUDE_EXAMPLES=OFF",
+            "-DLLVM_INCLUDE_DOCS=OFF",
+            "-DCLANG_INCLUDE_TESTS=OFF",
+            "-DCLANG_INCLUDE_DOCS=OFF",
+            "-DLLVM_ENABLE_TERMINFO=OFF",
+            "-DLLVM_ENABLE_ZLIB=OFF",
+            "-DLLVM_ENABLE_ZSTD=OFF",
+            "-DLLVM_ENABLE_LIBXML2=OFF",
+        ]
+        if shutil.which("ccache"):
+            native_cmake.append("-DLLVM_CCACHE_BUILD=ON")
+        if build_hid.startswith("linux-") and shutil.which("lld"):
+            native_cmake.append("-DLLVM_USE_LINKER=lld")
+        common.run(native_cmake)
+        common.run([
+            "cmake", "--build", str(native_build),
+            "-j", str(args.jobs),
+            "--target", "llvm-tblgen", "clang-tblgen",
+        ])
+
+        llvm_targets = "WebAssembly"
+        cmake_args = [
+            "cmake",
+            "-G", generator,
+            "-S", str(llvm_src / "llvm"),
+            "-B", str(llvm_build),
+            "-DCMAKE_BUILD_TYPE=Release",
+            "-DCMAKE_SYSTEM_NAME=Linux",
+            "-DCMAKE_SYSTEM_PROCESSOR=wasm64",
+            f"-DCMAKE_INSTALL_PREFIX={dev_prefix}",
+            f"-DCMAKE_C_COMPILER={tc_prefix / f'bin/{TRIPLE}-clang'}",
+            f"-DCMAKE_CXX_COMPILER={tc_prefix / f'bin/{TRIPLE}-clang++'}",
+            f"-DCMAKE_AR={tc_prefix / f'bin/{TRIPLE}-ar'}",
+            f"-DCMAKE_RANLIB={tc_prefix / f'bin/{TRIPLE}-ranlib'}",
+            f"-DCMAKE_NM={tc_prefix / f'bin/{TRIPLE}-nm'}",
+            f"-DCMAKE_STRIP={tc_prefix / f'bin/{TRIPLE}-strip'}",
+            "-DCMAKE_C_FLAGS=-Os -ffunction-sections -fdata-sections",
+            "-DCMAKE_CXX_FLAGS=-Os -ffunction-sections -fdata-sections -DCLANG_BUILD_STATIC -DLLVM_BUILD_STATIC",
+            "-DCMAKE_EXE_LINKER_FLAGS=-static -Wl,--gc-sections",
+            "-DCMAKE_SKIP_INSTALL_RPATH=ON",
+            f"-DLLVM_HOST_TRIPLE={TRIPLE}",
+            f"-DLLVM_DEFAULT_TARGET_TRIPLE={TRIPLE}",
+            "-DLLVM_ENABLE_PROJECTS=clang;lld",
+            f"-DLLVM_TARGETS_TO_BUILD={llvm_targets}",
+            f"-DLLVM_TABLEGEN={native_build / 'bin/llvm-tblgen'}",
+            f"-DCLANG_TABLEGEN={native_build / 'bin/clang-tblgen'}",
+            f"-DLLVM_NATIVE_TOOL_DIR={native_build / 'bin'}",
+            "-DLLVM_ENABLE_PIC=OFF",
+            "-DLLVM_ENABLE_THREADS=ON",
+            "-DLLVM_ENABLE_ASSERTIONS=OFF",
+            "-DLLVM_INCLUDE_TESTS=OFF",
+            "-DLLVM_INCLUDE_BENCHMARKS=OFF",
+            "-DLLVM_INCLUDE_EXAMPLES=OFF",
+            "-DLLVM_INCLUDE_DOCS=OFF",
+            "-DCLANG_INCLUDE_TESTS=OFF",
+            "-DCLANG_INCLUDE_DOCS=OFF",
+            "-DCLANG_ENABLE_STATIC_ANALYZER=OFF",
+            "-DCLANG_ENABLE_ARCMT=OFF",
+            "-DLLVM_ENABLE_PLUGINS=OFF",
+            "-DLLVM_ENABLE_TERMINFO=OFF",
+            "-DLLVM_ENABLE_ZLIB=OFF",
+            "-DLLVM_ENABLE_ZSTD=OFF",
+            "-DLLVM_ENABLE_LIBXML2=OFF",
+            "-DLLVM_ENABLE_LIBEDIT=OFF",
+            "-DLLVM_ENABLE_BACKTRACES=OFF",
+            "-DLLVM_ENABLE_CRASH_OVERRIDES=OFF",
+            "-DLLVM_BUILD_UTILS=OFF",
+        ]
         if shutil.which("ccache"):
             cmake_args.append("-DLLVM_CCACHE_BUILD=ON")
-        if hid.startswith("linux-") and shutil.which("lld"):
-            cmake_args.append("-DLLVM_USE_LINKER=lld")
+        build_targets = [
+            "clang",
+            "lld",
+            "llvm-ar",
+            "llvm-ranlib",
+            "llvm-nm",
+            "llvm-strip",
+            "llvm-objcopy",
+            "llvm-objdump",
+            "llvm-config",
+            "clang-resource-headers",
+            "llvm-libraries",
+            "llvm-headers",
+        ]
+    else:
+        # Include host native arch alongside WebAssembly so rustc can compile host proc-macros/build scripts.
+        host_llvm_target = "AArch64" if target_host.endswith("arm64") else "X86"
+        llvm_targets = f"WebAssembly;{host_llvm_target}"
+
+        cmake_args = [
+            "cmake",
+            "-G", generator,
+            "-S", str(llvm_src / "llvm"),
+            "-B", str(llvm_build),
+            "-DCMAKE_BUILD_TYPE=Release",
+            f"-DCMAKE_INSTALL_PREFIX={dev_prefix}",
+            "-DLLVM_ENABLE_PROJECTS=clang;lld",
+            f"-DLLVM_TARGETS_TO_BUILD={llvm_targets}",
+            "-DLLVM_ENABLE_ASSERTIONS=OFF",
+            "-DLLVM_INCLUDE_TESTS=OFF",
+            "-DLLVM_INCLUDE_BENCHMARKS=OFF",
+            "-DLLVM_INCLUDE_EXAMPLES=OFF",
+            "-DLLVM_INCLUDE_DOCS=OFF",
+            "-DCLANG_INCLUDE_TESTS=OFF",
+            "-DCLANG_INCLUDE_DOCS=OFF",
+            "-DLLVM_ENABLE_TERMINFO=OFF",
+            "-DLLVM_ENABLE_ZLIB=OFF",
+            "-DLLVM_ENABLE_ZSTD=OFF",
+            "-DLLVM_ENABLE_LIBXML2=OFF",
+            "-DLLVM_BUILD_UTILS=ON",
+            "-DLLVM_INSTALL_UTILS=ON",
+        ]
+        if target_is_windows:
+            if shutil.which("sccache"):
+                cmake_args.extend([
+                    "-DCMAKE_C_COMPILER_LAUNCHER=sccache",
+                    "-DCMAKE_CXX_COMPILER_LAUNCHER=sccache",
+                ])
+            elif shutil.which("ccache"):
+                cmake_args.append("-DLLVM_CCACHE_BUILD=ON")
+        else:
+            if shutil.which("ccache"):
+                cmake_args.append("-DLLVM_CCACHE_BUILD=ON")
+            if target_host.startswith("linux-") and shutil.which("lld"):
+                cmake_args.append("-DLLVM_USE_LINKER=lld")
+
+        build_targets = [
+            "clang",
+            "lld",
+            "llvm-ar",
+            "llvm-ranlib",
+            "llvm-nm",
+            "llvm-strip",
+            "llvm-objcopy",
+            "llvm-objdump",
+            "llvm-config",
+            "FileCheck",
+            "clang-resource-headers",
+            "llvm-libraries",
+            "llvm-headers",
+        ]
 
     common.run(cmake_args)
-
-    # Build runtime tools + llvm-config + LLVM/clang libraries needed for rustc linking
-    build_targets = [
-        "clang",
-        "lld",
-        "llvm-ar",
-        "llvm-ranlib",
-        "llvm-nm",
-        "llvm-strip",
-        "llvm-objcopy",
-        "llvm-objdump",
-        "llvm-config",
-        "FileCheck",
-        "clang-resource-headers",
-        "llvm-libraries",
-        "llvm-headers",
-    ]
     common.run(["cmake", "--build", str(llvm_build), "-j", str(args.jobs), "--target", *build_targets])
 
-    # 1. Assemble slim runtime tarball (`llvm-<tag>-<host>.tar.zst`)
+    # 1. Assemble slim runtime tarball (`llvm-<tag>-<target_host>.tar.zst`)
     llvm_bin = runtime_prefix / "llvm/bin"
     llvm_bin.mkdir(parents=True, exist_ok=True)
-    if common.is_windows():
+    if target_is_windows:
         for tool in ["clang.exe", "lld.exe", "llvm-ar.exe", "llvm-nm.exe", "llvm-objcopy.exe", "llvm-objdump.exe"]:
             src_bin = llvm_build / "bin" / tool
             if src_bin.is_file():
@@ -216,7 +372,19 @@ def main() -> None:
         for tool in ["clang-21", "lld", "llvm-ar", "llvm-nm", "llvm-objcopy", "llvm-objdump"]:
             src_bin = llvm_build / "bin" / tool
             if src_bin.is_file():
-                shutil.copy2(src_bin, llvm_bin / tool)
+                dst_bin = llvm_bin / tool
+                shutil.copy2(src_bin, dst_bin)
+                if is_wasm64:
+                    assert tc_prefix is not None
+                    common.run([
+                        str(tc_prefix / f"bin/{TRIPLE}-strip"),
+                        "--strip-debug",
+                        "--keep-section=submilli.target",
+                        str(dst_bin),
+                    ])
+                    if dst_bin.read_bytes()[:4] != b"\x00asm":
+                        raise SystemExit(f"Cross-compiled {tool} is not Wasm: {dst_bin}")
+                dst_bin.chmod(0o755)
         for link_name, target_name in [
             ("clang", "clang-21"),
             ("clang++", "clang-21"),
@@ -233,30 +401,26 @@ def main() -> None:
     if clang_lib_src.is_dir():
         shutil.copytree(clang_lib_src, runtime_prefix / "llvm/lib/clang", dirs_exist_ok=True)
 
-    create_relocatable_wrappers(runtime_prefix)
+    create_relocatable_wrappers(runtime_prefix, target_is_windows)
     meta = {
         "name": cfg["name"],
         "tag": tag,
         "upstream_version": cfg["upstream_version"],
         "submilli_version": cfg["submilli_version"],
         "llvm_targets": llvm_targets,
-        "host": hid,
+        "host": target_host,
     }
     (runtime_prefix / "llvm.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
 
-    # 2. Assemble LLVM dev tarball (`llvm-dev-<tag>-<host>.tar.zst`) for rustc
-    # Note: `llvm-libraries` is a build/install meta-target (each lib has its own CMake component),
-    # so use `cmake --build --target install-*` which installs to CMAKE_INSTALL_PREFIX (`dev_prefix`).
+    # 2. Assemble LLVM dev tarball (`llvm-dev-<tag>-<target_host>.tar.zst`) for rustc
     common.run([
         "cmake", "--build", str(llvm_build),
         "-j", str(args.jobs),
         "--target",
-        "install-llvm-config",
         "install-llvm-headers",
         "install-llvm-libraries",
         "install-cmake-exports",
     ])
-    # Ensure llvm-config and FileCheck binaries are in dev_prefix/bin
     dev_bin = dev_prefix / "bin"
     dev_bin.mkdir(parents=True, exist_ok=True)
     for util in (f"llvm-config{sfx}", f"FileCheck{sfx}"):
@@ -264,28 +428,34 @@ def main() -> None:
         dst_u = dev_bin / util
         if src_u.is_file() and not dst_u.is_file():
             shutil.copy2(src_u, dst_u)
+            if not target_is_windows:
+                dst_u.chmod(0o755)
 
-    # Verify llvm-dev actually contains the static LLVM libraries rustc links against
     llvm_config_bin = dev_bin / f"llvm-config{sfx}"
     if not llvm_config_bin.is_file():
         raise SystemExit(f"Missing llvm-config at {llvm_config_bin}")
-    import subprocess
-    libfiles = subprocess.check_output(
-        [str(llvm_config_bin), "--libfiles"], text=True
-    ).split()
-    missing_libs = [lf for lf in libfiles if not pathlib.Path(lf).is_file()]
-    if len(libfiles) < 20 or missing_libs:
-        raise SystemExit(
-            f"llvm-dev verification failed: {len(libfiles)} libfiles reported, "
-            f"{len(missing_libs)} missing (first 5: {missing_libs[:5]})"
-        )
-    print(f"Verified llvm-dev: {len(libfiles)} LLVM static libraries present", flush=True)
+    if is_wasm64:
+        static_libs = sorted((dev_prefix / "lib").glob("libLLVM*.a"))
+        if len(static_libs) < 20:
+            raise SystemExit(f"llvm-dev (linux-wasm64) verification failed: only {len(static_libs)} libLLVM*.a files")
+        print(f"Verified llvm-dev (linux-wasm64): {len(static_libs)} LLVM static libraries present", flush=True)
+    else:
+        libfiles = subprocess.check_output(
+            [str(llvm_config_bin), "--libfiles"], text=True
+        ).split()
+        missing_libs = [lf for lf in libfiles if not pathlib.Path(lf).is_file()]
+        if len(libfiles) < 20 or missing_libs:
+            raise SystemExit(
+                f"llvm-dev verification failed: {len(libfiles)} libfiles reported, "
+                f"{len(missing_libs)} missing (first 5: {missing_libs[:5]})"
+            )
+        print(f"Verified llvm-dev: {len(libfiles)} LLVM static libraries present", flush=True)
     (dev_prefix / "llvm-dev.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
 
     dist = args.dist_dir.resolve()
-    common.pack_tar_zst(runtime_prefix, dist / f"{tag}-{hid}.tar.zst")
+    common.pack_tar_zst(runtime_prefix, dist / f"{tag}-{target_host}.tar.zst")
     dev_tag = f"llvm-dev-{cfg['upstream_version']}_submilli-{cfg['submilli_version']}"
-    common.pack_tar_zst(dev_prefix, dist / f"{dev_tag}-{hid}.tar.zst")
+    common.pack_tar_zst(dev_prefix, dist / f"{dev_tag}-{target_host}.tar.zst")
 
 
 if __name__ == "__main__":
