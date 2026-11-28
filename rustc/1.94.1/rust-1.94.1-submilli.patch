@@ -194,3 +194,22 @@ index 47f6d6f3..c23b9f6a 100644
      }
  
      /// Path to the file defining the custom target, if any.
+diff --git a/src/bootstrap/src/lib.rs b/src/bootstrap/src/lib.rs
+index 00000000..11111111 100644
+--- a/src/bootstrap/src/lib.rs
++++ b/src/bootstrap/src/lib.rs
+@@ -1387,10 +1387,12 @@ impl Build {
+ 
+     /// Returns if this target should statically link the C runtime, if specified
+     fn crt_static(&self, target: TargetSelection) -> Option<bool> {
+-        if target.contains("pc-windows-msvc") {
++        if let Some(crt_static) = self.config.target_config.get(&target).and_then(|t| t.crt_static) {
++            Some(crt_static)
++        } else if target.contains("pc-windows-msvc") {
+             Some(true)
+         } else {
+-            self.config.target_config.get(&target).and_then(|t| t.crt_static)
++            None
+         }
+     }
+ 

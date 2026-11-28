@@ -219,6 +219,7 @@ def main() -> None:
     ranlib_bin = tc_prefix / "bin" / f"{TRIPLE}-ranlib{cmd_sfx}"
     linker_bin = tc_prefix / "bin" / f"{TRIPLE}-rust-linker{cmd_sfx}"
 
+    host_crt_static = "crt-static = false\n" if common.is_windows() else ""
     bootstrap_toml = f"""profile = "compiler"
 change-id = "ignore"
 
@@ -245,7 +246,7 @@ deny-warnings = false
 
 [target.{host_triple}]
 llvm-config = "{toml_path(llvm_config)}"
-
+{host_crt_static}
 [target.{TRIPLE}]
 cc = "{toml_path(cc_bin)}"
 cxx = "{toml_path(cxx_bin)}"
