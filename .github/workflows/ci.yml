@@ -297,6 +297,7 @@ jobs:
           merge-multiple: true
 
       - name: Build ${{ matrix.tool }} (${{ matrix.host }})
+        if: "!startsWith(matrix.host, 'windows-')"
         shell: bash
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -304,6 +305,16 @@ jobs:
           DEPS_FLAG=""
           if [[ -d deps-dist ]]; then DEPS_FLAG="--deps-dir deps-dist"; fi
           python3 "${{ matrix.tool }}/build.py" --dist-dir dist $DEPS_FLAG
+
+      - name: Build ${{ matrix.tool }} (${{ matrix.host }})
+        if: startsWith(matrix.host, 'windows-')
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $argsList = @("${{ matrix.tool }}/build.py", "--dist-dir", "dist")
+          if (Test-Path "deps-dist") { $argsList += @("--deps-dir", "deps-dist") }
+          python3 @argsList
 
       - name: Upload rustc artifact
         uses: actions/upload-artifact@v4
