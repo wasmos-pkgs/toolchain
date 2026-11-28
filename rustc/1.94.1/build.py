@@ -454,6 +454,129 @@ stacker = {{ path = "{toml_path(st_dir)}" }}
     common.pack_tar_zst(pkg_stage, out_archive)
 
 
+def _read_uleb128(data: bytes, pos: int) -> tuple[int, int]:
+    val = 0
+    shift = 0
+    while True:
+        b = data[pos]
+        pos += 1
+        val |= (b & 0x7F) << shift
+        if (b & 0x80) == 0:
+            return val, pos
+        shift += 7
+
+
+def _parse_wasm_metadata(wasm_path: pathlib.Path) -> tuple[dict[str, tuple[int, int]], list[tuple[str, str]]]:
+    """Return `(exports_by_name -> (kind, index), target_features -> [(prefix, name)])`."""
+    data = wasm_path.read_bytes()
+    if data[:8] != b"\x00asm\x01\x00\x00\x00":
+        raise SystemExit(f"Not a valid Wasm binary: {wasm_path}")
+    exports: dict[str, tuple[int, int]] = {}
+    features: list[tuple[str, str]] = []
+    pos = 8
+    while pos < len(data):
+        sec_id = data[pos]
+        pos += 1
+        sec_len, pos = _read_uleb128(data, pos)
+        sec_end = pos + sec_len
+        if sec_id == 7:  # Export section
+            count, p = _read_uleb128(data, pos)
+            for _ in range(count):
+                nlen, p = _read_uleb128(data, p)
+                name = data[p : p + nlen].decode("utf-8", errors="replace")
+                p += nlen
+                kind = data[p]
+                p += 1
+                idx, p = _read_uleb128(data, p)
+                exports[name] = (kind, idx)
+        elif sec_id == 0:  # Custom section
+            nlen, p = _read_uleb128(data, pos)
+            name = data[p : p + nlen].decode("utf-8", errors="replace")
+            p += nlen
+            if name == "target_features":
+                count, p = _read_uleb128(data, p)
+                for _ in range(count):
+                    prefix = chr(data[p])
+                    p += 1
+                    flen, p = _read_uleb128(data, p)
+                    fname = data[p : p + flen].decode("utf-8", errors="replace")
+                    p += flen
+                    features.append((prefix, fname))
+        pos = sec_end
+    return exports, features
+
+
+def _verify_wasm_disasm(
+    llvm_objdump: pathlib.Path,
+    wasm_path: pathlib.Path,
+    *,
+    sp_global_idx: int,
+    tls_global_idx: int | None,
+    require_atomics: bool,
+    allowed_sp_readonly_funcs: set[str],
+    check_all_funcs_no_redzone: bool,
+) -> None:
+    """Verify M0-08 codegen invariants on a Wasm object or linked binary."""
+    disasm = subprocess.check_output(
+        [str(llvm_objdump), "-d", str(wasm_path)],
+        text=True,
+    )
+    func_re = re.compile(r"^[0-9a-fA-F]+\s+<([^>]+)>:\s*$")
+    gget_re = re.compile(r"\bglobal\.get\s+(\d+)\b")
+    gset_re = re.compile(r"\bglobal\.set\s+(\d+)\b")
+    atomic_re = re.compile(r"\b(?:i32|i64)\.atomic\.")
+
+    funcs_sp_get_without_set: list[str] = []
+    has_atomic_inst = False
+    has_tls_get = False
+
+    cur_func: str | None = None
+    cur_sp_get = False
+    cur_sp_set = False
+
+    def finish_func() -> None:
+        if cur_func is not None and cur_sp_get and not cur_sp_set:
+            if cur_func not in allowed_sp_readonly_funcs:
+                funcs_sp_get_without_set.append(cur_func)
+
+    for line in disasm.splitlines():
+        m = func_re.match(line)
+        if m:
+            finish_func()
+            cur_func = m.group(1)
+            cur_sp_get = False
+            cur_sp_set = False
+            continue
+        if cur_func is None or cur_func == "CODE":
+            continue
+        mg = gget_re.search(line)
+        if mg:
+            idx = int(mg.group(1))
+            if idx == sp_global_idx:
+                cur_sp_get = True
+            if tls_global_idx is not None and idx == tls_global_idx:
+                has_tls_get = True
+        ms = gset_re.search(line)
+        if ms and int(ms.group(1)) == sp_global_idx:
+            cur_sp_set = True
+        if atomic_re.search(line):
+            has_atomic_inst = True
+    finish_func()
+
+    if require_atomics and not has_atomic_inst:
+        raise SystemExit(f"Verification failed for {wasm_path}: no Wasm atomic instructions emitted")
+    if tls_global_idx is not None and not has_tls_get:
+        raise SystemExit(
+            f"Verification failed for {wasm_path}: no native TLS accesses (global.get {tls_global_idx})"
+        )
+    if check_all_funcs_no_redzone and funcs_sp_get_without_set:
+        sample = ", ".join(funcs_sp_get_without_set[:10])
+        raise SystemExit(
+            f"Verification failed for {wasm_path}: {len(funcs_sp_get_without_set)} function(s) "
+            f"read __stack_pointer (global {sp_global_idx}) without writing it back (red zone?): {sample}"
+        )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--dist-dir", type=pathlib.Path, default=REPO_ROOT / "dist")
@@ -678,17 +801,117 @@ crt-static = true
         pkg_stage,
     )
 
-    # Smoke-test `cargo build --release --target wasm64-submilli-linux-musl` with bundled cargo + rustc
+    # Bundle patched libc-0.2.178 source under share/wasmos/libc before cargo smoke test
+    # so the smoke test exercises our exact bundled libc signal layouts too.
+    bundled_libc = pkg_stage / "share/wasmos/libc"
+    shutil.copytree(rust_src / "library/wasmos-libc", bundled_libc, symlinks=True)
+
+    # Smoke-test `cargo build --release --target wasm64-submilli-linux-musl` with bundled cargo + rustc,
+    # exercising std::thread, AtomicU64, native thread_local!, red-zone-free leaf functions, and
+    # ABI v2 libc signal layouts (M0-08).
     cargo_smoke = work / "cargo-smoke"
     if cargo_smoke.exists():
         shutil.rmtree(cargo_smoke)
     (cargo_smoke / "src").mkdir(parents=True, exist_ok=True)
     (cargo_smoke / "Cargo.toml").write_text(
-        '[package]\nname = "cargo-smoke"\nversion = "0.1.0"\nedition = "2021"\n',
+        f'[package]\nname = "cargo-smoke"\nversion = "0.1.0"\nedition = "2021"\n\n'
+        f'[dependencies]\nlibc = {{ path = "{toml_path(bundled_libc)}" }}\n',
         encoding="utf-8",
     )
     (cargo_smoke / "src/main.rs").write_text(
-        'fn main() { println!("hello from cargo +wasmos"); }\n',
+        """use std::cell::Cell;
+use std::hint::black_box;
+use std::mem::{align_of, offset_of, size_of};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::thread;
+
+const _: () = {
+    assert!(size_of::<libc::mcontext_t>() == 64);
+    assert!(align_of::<libc::mcontext_t>() == 8);
+    assert!(offset_of!(libc::mcontext_t, sp) == 0);
+    assert!(offset_of!(libc::mcontext_t, pc) == 8);
+    assert!(offset_of!(libc::mcontext_t, fault_address) == 16);
+    assert!(size_of::<libc::ucontext_t>() == 232);
+    assert!(offset_of!(libc::ucontext_t, uc_flags) == 0);
+    assert!(offset_of!(libc::ucontext_t, uc_link) == 8);
+    assert!(offset_of!(libc::ucontext_t, uc_stack) == 16);
+    assert!(offset_of!(libc::ucontext_t, uc_sigmask) == 40);
+    assert!(offset_of!(libc::ucontext_t, uc_mcontext) == 168);
+    assert!(libc::MINSIGSTKSZ == 2048);
+    assert!(libc::SIGSTKSZ == 8192);
+};
+
+static DROPPED_THREADS: AtomicU64 = AtomicU64::new(0);
+
+struct TlsDropGuard;
+impl Drop for TlsDropGuard {
+    fn drop(&mut self) {
+        DROPPED_THREADS.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+thread_local! {
+    static TLS_COUNTER: Cell<u64> = const { Cell::new(7) };
+    static TLS_GUARD: TlsDropGuard = const { TlsDropGuard };
+}
+
+#[inline(never)]
+fn leaf_stack_user(seed: u64) -> u64 {
+    let mut buf = [0u64; 4];
+    let p = black_box(buf.as_mut_ptr());
+    unsafe {
+        p.write_volatile(seed);
+        p.add(1).write_volatile(seed ^ 0x55aa);
+        p.add(2).write_volatile(seed.wrapping_add(1));
+        p.add(3).write_volatile(seed.wrapping_mul(3));
+        p.read_volatile()
+            .wrapping_add(p.add(1).read_volatile())
+            .wrapping_add(p.add(2).read_volatile())
+            .wrapping_add(p.add(3).read_volatile())
+    }
+}
+
+fn main() {
+    let shared = Arc::new(AtomicU64::new(10));
+    TLS_COUNTER.with(|c| c.set(100));
+
+    let mut handles = Vec::new();
+    for i in 1..=4u64 {
+        let s = Arc::clone(&shared);
+        handles.push(thread::spawn(move || {
+            TLS_GUARD.with(|_| {});
+            let initial = TLS_COUNTER.with(|c| c.get());
+            assert_eq!(initial, 7);
+            TLS_COUNTER.with(|c| c.set(initial + i * 10));
+            let after = TLS_COUNTER.with(|c| c.get());
+            assert_eq!(after, 7 + i * 10);
+            s.fetch_add(after, Ordering::SeqCst);
+            leaf_stack_user(after)
+        }));
+    }
+
+    let mut leaf_sum = 0u64;
+    for h in handles {
+        leaf_sum = leaf_sum.wrapping_add(h.join().expect("thread join"));
+    }
+
+    assert_eq!(TLS_COUNTER.with(|c| c.get()), 100);
+    assert_eq!(DROPPED_THREADS.load(Ordering::SeqCst), 4);
+    let expected_total = 10 + (17 + 27 + 37 + 47);
+    let prev = shared
+        .compare_exchange(expected_total, expected_total + 1, Ordering::SeqCst, Ordering::SeqCst)
+        .expect("cas");
+    assert_eq!(prev, expected_total);
+    assert_eq!(shared.load(Ordering::SeqCst), expected_total + 1);
+    println!(
+        "cargo-smoke ok: total={} dropped={} leaf={}",
+        shared.load(Ordering::SeqCst),
+        DROPPED_THREADS.load(Ordering::SeqCst),
+        leaf_sum
+    );
+}
+""",
         encoding="utf-8",
     )
     cargo_env = env.copy()
@@ -709,10 +932,70 @@ crt-static = true
     cargo_smoke_bin = cargo_smoke / "target" / TRIPLE / "release/cargo-smoke"
     if cargo_smoke_bin.read_bytes()[:4] != b"\x00asm":
         raise SystemExit(f"Cargo smoke test binary is not Wasm: {cargo_smoke_bin}")
-    print(f"Cargo smoke test OK -> {cargo_smoke_bin} ({cargo_smoke_bin.stat().st_size} bytes)", flush=True)
 
-    # Also bundle patched libc-0.2.178 source under share/wasmos/libc for crates needing patch.crates-io.libc
-    shutil.copytree(rust_src / "library/wasmos-libc", pkg_stage / "share/wasmos/libc", symlinks=True)
+    # Verify M0-08 codegen invariants on both a standalone Rust object and the linked binary.
+    llvm_objdump = tc_prefix / "llvm/bin" / f"llvm-objdump{sfx}"
+    obj_smoke = smoke_dir / "m0_08_obj.o"
+    common.run(
+        [
+            str(pkg_stage / "bin" / f"rustc{sfx}"),
+            "--target",
+            TRIPLE,
+            "--crate-type=bin",
+            "--emit=obj",
+            "-O",
+            str(cargo_smoke / "src/main.rs"),
+            "--extern",
+            f"libc={next((cargo_smoke / 'target' / TRIPLE / 'release/deps').glob('liblibc-*.rlib'))}",
+            "-o",
+            str(obj_smoke),
+        ],
+        env=env,
+    )
+    _, obj_features = _parse_wasm_metadata(obj_smoke)
+    obj_feature_set = set(obj_features)
+    for req_feat in ("atomics", "bulk-memory", "extended-const", "tail-call"):
+        if ("+", req_feat) not in obj_feature_set:
+            raise SystemExit(
+                f"Rust object {obj_smoke} missing required target feature '+{req_feat}': {obj_features}"
+            )
+    _verify_wasm_disasm(
+        llvm_objdump,
+        obj_smoke,
+        sp_global_idx=0,
+        tls_global_idx=None,
+        require_atomics=True,
+        allowed_sp_readonly_funcs=set(),
+        check_all_funcs_no_redzone=True,
+    )
+
+    bin_exports, bin_features = _parse_wasm_metadata(cargo_smoke_bin)
+    bin_feature_set = set(bin_features)
+    for req_feat in ("atomics", "bulk-memory"):
+        if ("+", req_feat) not in bin_feature_set:
+            raise SystemExit(
+                f"Linked Rust binary {cargo_smoke_bin} missing '+{req_feat}': {bin_features}"
+            )
+    sp_exp = bin_exports.get("__stack_pointer")
+    tls_exp = bin_exports.get("__tls_base")
+    if sp_exp is None or sp_exp[0] != 3:
+        raise SystemExit(f"Linked Rust binary missing __stack_pointer global export: {bin_exports}")
+    if tls_exp is None or tls_exp[0] != 3:
+        raise SystemExit(f"Linked Rust binary missing __tls_base global export: {bin_exports}")
+    _verify_wasm_disasm(
+        llvm_objdump,
+        cargo_smoke_bin,
+        sp_global_idx=sp_exp[1],
+        tls_global_idx=tls_exp[1],
+        require_atomics=True,
+        allowed_sp_readonly_funcs={"_start"},
+        check_all_funcs_no_redzone=True,
+    )
+    print(
+        f"Cargo smoke test OK -> {cargo_smoke_bin} ({cargo_smoke_bin.stat().st_size} bytes; "
+        f"atomics, native TLS, no red zone, libc v2 signal layouts verified)",
+        flush=True,
+    )
 
     meta = {
         "name": cfg["name"],

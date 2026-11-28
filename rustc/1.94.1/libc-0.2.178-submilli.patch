@@ -45,6 +45,58 @@ diff -ruN a/src/unix/linux_like/linux/mod.rs b/src/unix/linux_like/linux/mod.rs
          )),
          repr(align(8))
      )]
+diff -ruN a/src/unix/linux_like/linux/musl/b64/aarch64/mod.rs b/src/unix/linux_like/linux/musl/b64/aarch64/mod.rs
+--- a/src/unix/linux_like/linux/musl/b64/aarch64/mod.rs	2006-07-24 04:21:28
++++ b/src/unix/linux_like/linux/musl/b64/aarch64/mod.rs	2026-11-28 19:40:00
+@@ -96,6 +96,7 @@
+         pub uc_mcontext: mcontext_t,
+     }
+ 
++    #[cfg(not(target_arch = "wasm64"))]
+     #[repr(align(16))]
+     pub struct mcontext_t {
+         pub fault_address: c_ulong,
+@@ -106,6 +107,14 @@
+         __reserved: Padding<[u64; 512]>,
+     }
+ 
++    #[cfg(target_arch = "wasm64")]
++    pub struct mcontext_t {
++        pub sp: c_ulong,
++        pub pc: c_ulong,
++        pub fault_address: c_ulong,
++        __reserved: Padding<[c_ulong; 5]>,
++    }
++
+     #[repr(align(8))]
+     pub struct clone_args {
+         pub flags: c_ulonglong,
+@@ -318,8 +327,14 @@
+ pub const POLLWRNORM: c_short = 0x100;
+ pub const POLLWRBAND: c_short = 0x200;
+ 
++#[cfg(not(target_arch = "wasm64"))]
+ pub const MINSIGSTKSZ: size_t = 6144;
++#[cfg(not(target_arch = "wasm64"))]
+ pub const SIGSTKSZ: size_t = 12288;
++#[cfg(target_arch = "wasm64")]
++pub const MINSIGSTKSZ: size_t = 2048;
++#[cfg(target_arch = "wasm64")]
++pub const SIGSTKSZ: size_t = 8192;
+ 
+ pub const MADV_SOFT_OFFLINE: c_int = 101;
+ pub const SYS_io_setup: c_long = 0;
+@@ -564,6 +579,10 @@
+ pub const SYS_sendmmsg: c_long = 269;
+ pub const SYS_process_vm_readv: c_long = 270;
+ pub const SYS_process_vm_writev: c_long = 271;
++#[cfg(target_arch = "wasm64")]
++pub const SYS_riscv_hwprobe: c_long = 258;
++#[cfg(target_arch = "wasm64")]
++pub const SYS_riscv_flush_icache: c_long = 259;
+ pub const SYS_kcmp: c_long = 272;
+ pub const SYS_finit_module: c_long = 273;
+ pub const SYS_sched_setattr: c_long = 274;
 diff -ruN a/src/unix/linux_like/linux/musl/b64/mod.rs b/src/unix/linux_like/linux/musl/b64/mod.rs
 --- a/src/unix/linux_like/linux/musl/b64/mod.rs	2006-07-24 04:21:28
 +++ b/src/unix/linux_like/linux/musl/b64/mod.rs	2026-11-28 08:36:27

@@ -30,13 +30,13 @@ new file mode 100644
 index 00000000..ea6016ff
 --- /dev/null
 +++ b/compiler/rustc_target/src/spec/targets/wasm64_submilli_linux_musl.rs
-@@ -0,0 +1,55 @@
+@@ -0,0 +1,57 @@
 +//! The `wasm64-submilli-linux-musl` target is a 64-bit WebAssembly (`memory64`)
 +//! Linux/musl target for the Submilli WasmOS application kernel.
 +
 +use crate::spec::{
 +    Arch, BinaryFormat, Cc, Env, LinkSelfContainedDefault, LinkerFlavor, Os, PanicStrategy,
-+    RelocModel, Target, TargetMetadata, TargetOptions, cvs,
++    RelocModel, Target, TargetMetadata, TargetOptions, TlsModel, cvs,
 +};
 +
 +pub(crate) fn target() -> Target {
@@ -58,7 +58,9 @@ index 00000000..ea6016ff
 +        panic_strategy: PanicStrategy::Abort,
 +        relocation_model: RelocModel::Static,
 +        singlethread: false,
-+        has_thread_local: false,
++        has_thread_local: true,
++        tls_model: TlsModel::LocalExec,
++        disable_redzone: true,
 +        linker: Some("wasm64-submilli-linux-musl-rust-linker".into()),
 +        linker_flavor: LinkerFlavor::WasmLld(Cc::Yes),
 +        link_self_contained: LinkSelfContainedDefault::False,
@@ -67,7 +69,7 @@ index 00000000..ea6016ff
 +        crt_static_allows_dylibs: false,
 +        main_needs_argc_argv: true,
 +        entry_name: "__main_argc_argv".into(),
-+        features: "+bulk-memory,+mutable-globals,+sign-ext,+nontrapping-fptoint,+reference-types,+tail-call".into(),
++        features: "+atomics,+bulk-memory,+extended-const,+mutable-globals,+sign-ext,+nontrapping-fptoint,+reference-types,+tail-call".into(),
 +        llvm_args: cvs!["-wasm-use-legacy-eh=false"],
 +        ..Default::default()
 +    };
