@@ -13,5 +13,10 @@ wasmos-abi = { git = "https://github.com/submilli/wasmos.git", rev = "423c96e985
 wasm-encoder = { version = "0.263", features = ["wasmparser"] }
 wasmparser = "0.263"
 
+[dev-dependencies]
+# Text-format fixtures, and an engine to run instrumented modules through the fork protocol.
+wat = "1"
+wasmtime = { version = "49", default-features = false, features = ["cranelift", "runtime", "std", "threads", "gc", "gc-drc"] }
+
 [lints]
 workspace = true

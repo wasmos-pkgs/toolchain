@@ -13,8 +13,9 @@ use std::path::PathBuf;
 
 use wasm_encoder::reencode::{self, Reencode};
 use wasm_encoder::{
-    BlockType as EncBlockType, Catch as EncCatch, CodeSection, CustomSection, ExportKind, Function,
-    FunctionSection, Instruction, MemArg, MemArgTarget, Module, NameSection, ValType as EncValType,
+    BlockType as EncBlockType, Catch as EncCatch, CodeSection, CustomSection, EntityType,
+    ExportKind, Function, FunctionSection, GlobalType as EncGlobalType, ImportSection, Instruction,
+    MemArg, MemArgTarget, Module, NameMap, NameSection, TypeSection, ValType as EncValType,
 };
 use wasmos_abi::syscalls::{lookup_by_import_name, LINUX_MODULE};
 use wasmos_abi::{
@@ -24,8 +25,8 @@ use wasmos_abi::{
 use wasmparser::{
     BinaryReader, BinaryReaderError, BlockType, Catch, CodeSectionReader, CompositeInnerType,
     CustomSectionReader, ElementItems, ExportSectionReader, ExternalKind, FuncType, FunctionBody,
-    FunctionSectionReader, Name, NameSectionReader, Operator, Parser, Payload, RefType, TypeRef,
-    ValType, Validator, WasmFeatures,
+    FunctionSectionReader, ImportSectionReader, Name, Operator, Parser, Payload, RefType, TypeRef,
+    TypeSectionReader, ValType, Validator, WasmFeatures,
 };
 
 pub const FORK_EXPORTS_SECTION_NAME: &str = "submilli.fork_exports";
@@ -35,7 +36,15 @@ pub enum PostlinkError {
     Parse(BinaryReaderError),
     Reencode(String),
     InvalidTargetHeader,
-    MissingGlobalExport(&'static str),
+    /// An instruction the ABI does not allow (`docs/abi.md` section 2.1), anywhere in the module.
+    ForbiddenInstruction {
+        func_idx: u32,
+        name: &'static str,
+    },
+    /// `submilli.__kernel_block` is imported with a type other than an `i64` global.
+    KernelBlockImportType,
+    /// An import has to be appended but the module has no import section to append to.
+    MissingImportSection,
     InvalidIndex(&'static str),
     UnsupportedForkConstruct(String),
     Validation(BinaryReaderError),
@@ -47,11 +56,17 @@ impl fmt::Display for PostlinkError {
             Self::Parse(e) => write!(f, "wasm parse error: {e}"),
             Self::Reencode(msg) => write!(f, "wasm reencode error: {msg}"),
             Self::InvalidTargetHeader => write!(f, "invalid submilli.target custom section"),
-            Self::MissingGlobalExport(name) => {
-                write!(
-                    f,
-                    "fork-instrumented module missing required global export `{name}`"
-                )
+            Self::ForbiddenInstruction { func_idx, name } => write!(
+                f,
+                "function {func_idx} uses `{name}`, which is not part of the \
+                 wasm64-submilli-linux-musl ABI"
+            ),
+            Self::KernelBlockImportType => write!(
+                f,
+                "`submilli.__kernel_block` must be imported as an `i64` global"
+            ),
+            Self::MissingImportSection => {
+                write!(f, "module has no import section to append an import to")
             }
             Self::InvalidIndex(ctx) => write!(f, "out-of-bounds index in {ctx}"),
             Self::UnsupportedForkConstruct(msg) => {
@@ -79,17 +94,68 @@ pub struct PostlinkStats {
     pub instrumented: bool,
 }
 
-#[derive(Clone, Copy)]
-enum KbMode {
-    StaticTls {
-        tls_base_global: u32,
-        kb_offset_global: u32,
-    },
-    ImportedGlobal(u32),
+/// A function import appended after the module's own function imports.
+#[derive(Clone, Debug)]
+struct AddedFuncImport {
+    module: String,
+    name: String,
+    type_idx: u32,
+}
+
+/// A global import appended after the module's own global imports.
+#[derive(Clone, Debug)]
+struct AddedGlobalImport {
+    module: String,
+    name: String,
+    ty: ValType,
+    mutable: bool,
+}
+
+/// What a rewrite adds to the module's index spaces.
+///
+/// Imports come before definitions in every index space, so appending an import shifts the
+/// index of every defined function (or global) by one. Appended types go to the end of the
+/// type section and shift nothing. Everything in the rewriter works in the *original* index
+/// space, including trampolines, which are numbered after the last original function; indices
+/// are translated once, where they are written out, by [`IndexMap`].
+#[derive(Clone, Debug, Default)]
+struct IndexPlan {
+    func_imports: Vec<AddedFuncImport>,
+    global_imports: Vec<AddedGlobalImport>,
+    types: Vec<FuncType>,
+}
+
+/// Translation from original to rewritten function and global indices.
+#[derive(Clone, Copy, Debug, Default)]
+struct IndexMap {
+    orig_func_imports: u32,
+    added_func_imports: u32,
+    orig_global_imports: u32,
+    added_global_imports: u32,
+}
+
+impl IndexMap {
+    fn shift(idx: u32, imports: u32, added: u32) -> Result<u32, PostlinkError> {
+        if idx < imports {
+            Ok(idx)
+        } else {
+            idx.checked_add(added)
+                .ok_or(PostlinkError::InvalidIndex("shifted index"))
+        }
+    }
+
+    fn func(self, idx: u32) -> Result<u32, PostlinkError> {
+        Self::shift(idx, self.orig_func_imports, self.added_func_imports)
+    }
+
+    fn global(self, idx: u32) -> Result<u32, PostlinkError> {
+        Self::shift(idx, self.orig_global_imports, self.added_global_imports)
+    }
 }
 
 #[derive(Clone, Debug)]
 struct ImportedFunc {
+    name: String,
     type_idx: u32,
     is_process_fork: bool,
     may_fork_cross_dso: bool,
@@ -101,9 +167,9 @@ struct ModuleInfo {
     imported_funcs: Vec<ImportedFunc>,
     defined_func_types: Vec<u32>,
     global_types: Vec<ValType>,
-    tls_base_global: Option<u32>,
-    kb_offset_global: Option<u32>,
+    num_imported_globals: u32,
     imported_kb_global: Option<u32>,
+    has_import_section: bool,
     has_dylink: bool,
     has_imported_table: bool,
     has_defined_table: bool,
@@ -335,6 +401,7 @@ fn analyze_module(
                 }
             }
             Payload::ImportSection(reader) => {
+                info.has_import_section = true;
                 for import in reader.into_imports() {
                     let import = import?;
                     match import.ty {
@@ -348,6 +415,7 @@ fn analyze_module(
                                     || (has_dylink_hint
                                         && !known_so_exports.contains(import.name)));
                             info.imported_funcs.push(ImportedFunc {
+                                name: import.name.to_string(),
                                 type_idx,
                                 is_process_fork,
                                 may_fork_cross_dso,
@@ -359,9 +427,16 @@ fn analyze_module(
                             if import.module == SUBMILLI_MODULE
                                 && import.name == SUBMILLI_KERNEL_BLOCK_IMPORT
                             {
+                                if g.content_type != ValType::I64 {
+                                    return Err(PostlinkError::KernelBlockImportType);
+                                }
                                 info.imported_kb_global = Some(idx_u32);
                             }
                             info.global_types.push(g.content_type);
+                            info.num_imported_globals = info
+                                .num_imported_globals
+                                .checked_add(1)
+                                .ok_or(PostlinkError::InvalidIndex("global import count"))?;
                         }
                         TypeRef::Table(_) => {
                             info.has_imported_table = true;
@@ -436,12 +511,20 @@ fn analyze_module(
         record_addr_taken(&mut info, f)?;
     }
 
-    for body in &code_bodies {
+    for (def_idx, body) in code_bodies.iter().enumerate() {
         let mut callees = BTreeSet::new();
         let mut indirect_sigs = BTreeSet::new();
         let mut ops = body.get_operators_reader()?;
         while !ops.eof() {
-            match ops.read()? {
+            let op = ops.read()?;
+            if let Some(name) = forbidden_instruction(&op) {
+                let func_idx = u32::try_from(def_idx)
+                    .ok()
+                    .and_then(|d| info.num_imported_funcs().checked_add(d))
+                    .ok_or(PostlinkError::InvalidIndex("func index"))?;
+                return Err(PostlinkError::ForbiddenInstruction { func_idx, name });
+            }
+            match op {
                 Operator::Call { function_index } | Operator::ReturnCall { function_index } => {
                     callees.insert(function_index);
                 }
@@ -463,6 +546,18 @@ fn analyze_module(
     Ok(info)
 }
 
+/// Instructions the ABI forbids in any function (`docs/abi.md` section 2.1): only the kernel
+/// changes the address space, and blocking goes through `futex`.
+fn forbidden_instruction(op: &Operator<'_>) -> Option<&'static str> {
+    match op {
+        Operator::MemoryGrow { .. } => Some("memory.grow"),
+        Operator::MemoryAtomicWait32 { .. } => Some("memory.atomic.wait32"),
+        Operator::MemoryAtomicWait64 { .. } => Some("memory.atomic.wait64"),
+        Operator::MemoryAtomicNotify { .. } => Some("memory.atomic.notify"),
+        _ => None,
+    }
+}
+
 fn process_exports(
     info: &mut ModuleInfo,
     reader: ExportSectionReader<'_>,
@@ -470,13 +565,6 @@ fn process_exports(
     for export in reader {
         let export = export?;
         match export.kind {
-            ExternalKind::Global => {
-                if export.name == "__tls_base" {
-                    info.tls_base_global = Some(export.index);
-                } else if export.name == "__submilli_kernel_block" {
-                    info.kb_offset_global = Some(export.index);
-                }
-            }
             ExternalKind::Func | ExternalKind::FuncExact => {
                 if export.name == "__libc_start_main" {
                     info.defines_libc_start_main = true;
@@ -1400,6 +1488,92 @@ impl<'m> TypeTracker<'m> {
                 state.pop_n(2)?;
                 state.push(ValType::F64);
             }
+            // Threads proposal, on the unshared memory. `memory.atomic.wait*` and `notify`
+            // never get here: `analyze_module` rejects them for the whole module.
+            Operator::AtomicFence { .. } => {}
+            Operator::I32AtomicLoad { .. }
+            | Operator::I32AtomicLoad8U { .. }
+            | Operator::I32AtomicLoad16U { .. } => {
+                let _ = state.pop()?;
+                state.push(ValType::I32);
+            }
+            Operator::I64AtomicLoad { .. }
+            | Operator::I64AtomicLoad8U { .. }
+            | Operator::I64AtomicLoad16U { .. }
+            | Operator::I64AtomicLoad32U { .. } => {
+                let _ = state.pop()?;
+                state.push(ValType::I64);
+            }
+            Operator::I32AtomicStore { .. }
+            | Operator::I32AtomicStore8 { .. }
+            | Operator::I32AtomicStore16 { .. }
+            | Operator::I64AtomicStore { .. }
+            | Operator::I64AtomicStore8 { .. }
+            | Operator::I64AtomicStore16 { .. }
+            | Operator::I64AtomicStore32 { .. } => {
+                state.pop_n(2)?;
+            }
+            Operator::I32AtomicRmwAdd { .. }
+            | Operator::I32AtomicRmw8AddU { .. }
+            | Operator::I32AtomicRmw16AddU { .. }
+            | Operator::I32AtomicRmwSub { .. }
+            | Operator::I32AtomicRmw8SubU { .. }
+            | Operator::I32AtomicRmw16SubU { .. }
+            | Operator::I32AtomicRmwAnd { .. }
+            | Operator::I32AtomicRmw8AndU { .. }
+            | Operator::I32AtomicRmw16AndU { .. }
+            | Operator::I32AtomicRmwOr { .. }
+            | Operator::I32AtomicRmw8OrU { .. }
+            | Operator::I32AtomicRmw16OrU { .. }
+            | Operator::I32AtomicRmwXor { .. }
+            | Operator::I32AtomicRmw8XorU { .. }
+            | Operator::I32AtomicRmw16XorU { .. }
+            | Operator::I32AtomicRmwXchg { .. }
+            | Operator::I32AtomicRmw8XchgU { .. }
+            | Operator::I32AtomicRmw16XchgU { .. } => {
+                state.pop_n(2)?;
+                state.push(ValType::I32);
+            }
+            Operator::I64AtomicRmwAdd { .. }
+            | Operator::I64AtomicRmw8AddU { .. }
+            | Operator::I64AtomicRmw16AddU { .. }
+            | Operator::I64AtomicRmw32AddU { .. }
+            | Operator::I64AtomicRmwSub { .. }
+            | Operator::I64AtomicRmw8SubU { .. }
+            | Operator::I64AtomicRmw16SubU { .. }
+            | Operator::I64AtomicRmw32SubU { .. }
+            | Operator::I64AtomicRmwAnd { .. }
+            | Operator::I64AtomicRmw8AndU { .. }
+            | Operator::I64AtomicRmw16AndU { .. }
+            | Operator::I64AtomicRmw32AndU { .. }
+            | Operator::I64AtomicRmwOr { .. }
+            | Operator::I64AtomicRmw8OrU { .. }
+            | Operator::I64AtomicRmw16OrU { .. }
+            | Operator::I64AtomicRmw32OrU { .. }
+            | Operator::I64AtomicRmwXor { .. }
+            | Operator::I64AtomicRmw8XorU { .. }
+            | Operator::I64AtomicRmw16XorU { .. }
+            | Operator::I64AtomicRmw32XorU { .. }
+            | Operator::I64AtomicRmwXchg { .. }
+            | Operator::I64AtomicRmw8XchgU { .. }
+            | Operator::I64AtomicRmw16XchgU { .. }
+            | Operator::I64AtomicRmw32XchgU { .. } => {
+                state.pop_n(2)?;
+                state.push(ValType::I64);
+            }
+            Operator::I32AtomicRmwCmpxchg { .. }
+            | Operator::I32AtomicRmw8CmpxchgU { .. }
+            | Operator::I32AtomicRmw16CmpxchgU { .. } => {
+                state.pop_n(3)?;
+                state.push(ValType::I32);
+            }
+            Operator::I64AtomicRmwCmpxchg { .. }
+            | Operator::I64AtomicRmw8CmpxchgU { .. }
+            | Operator::I64AtomicRmw16CmpxchgU { .. }
+            | Operator::I64AtomicRmw32CmpxchgU { .. } => {
+                state.pop_n(3)?;
+                state.push(ValType::I64);
+            }
             simd => self.apply_simd_op(simd, state)?,
         }
         Ok(())
@@ -1479,6 +1653,29 @@ impl Reencode for PassThroughReencoder {
     type Error = String;
 }
 
+/// Reencodes single instructions for a rewritten function body, translating function and
+/// global indices from the original index space.
+struct RemapReencoder(IndexMap);
+
+impl Reencode for RemapReencoder {
+    type Error = PostlinkError;
+
+    fn function_index(&mut self, func: u32) -> Result<u32, reencode::Error<Self::Error>> {
+        self.0.func(func).map_err(reencode::Error::UserError)
+    }
+
+    fn global_index(&mut self, global: u32) -> Result<u32, reencode::Error<Self::Error>> {
+        self.0.global(global).map_err(reencode::Error::UserError)
+    }
+}
+
+fn reencode_error(e: reencode::Error<PostlinkError>) -> PostlinkError {
+    match e {
+        reencode::Error::UserError(ue) => ue,
+        other => PostlinkError::Reencode(format!("{other:?}")),
+    }
+}
+
 fn enc_valtype(ty: ValType) -> Result<EncValType, PostlinkError> {
     PassThroughReencoder
         .val_type(ty)
@@ -1515,7 +1712,9 @@ fn local_indices(locs: &[BorrowedLocal]) -> Vec<u32> {
 
 struct FuncEmitter<'m> {
     func_results: Vec<ValType>,
-    kb_mode: KbMode,
+    /// Index of the `submilli.__kernel_block` global, already in the rewritten index space.
+    kb_global: u32,
+    index_map: IndexMap,
     next_local: u32,
     added_locals: Vec<EncValType>,
     saved_locals: Vec<(u32, ValType)>,
@@ -1534,7 +1733,8 @@ impl<'m> FuncEmitter<'m> {
     fn new(
         orig_locals: &[ValType],
         func_results: Vec<ValType>,
-        kb_mode: KbMode,
+        kb_global: u32,
+        index_map: IndexMap,
     ) -> Result<Self, PostlinkError> {
         let next_local =
             u32::try_from(orig_locals.len()).map_err(|_| PostlinkError::InvalidIndex("locals"))?;
@@ -1548,7 +1748,8 @@ impl<'m> FuncEmitter<'m> {
         }
         let mut emitter = Self {
             func_results,
-            kb_mode,
+            kb_global,
+            index_map,
             next_local,
             added_locals: Vec::new(),
             saved_locals,
@@ -1681,19 +1882,7 @@ impl<'m> FuncEmitter<'m> {
     }
 
     fn emit_compute_kb_addr(&self, out: &mut Vec<Instruction<'m>>) {
-        match self.kb_mode {
-            KbMode::StaticTls {
-                tls_base_global,
-                kb_offset_global,
-            } => {
-                out.push(Instruction::GlobalGet(tls_base_global));
-                out.push(Instruction::GlobalGet(kb_offset_global));
-                out.push(Instruction::I64Add);
-            }
-            KbMode::ImportedGlobal(kb_global) => {
-                out.push(Instruction::GlobalGet(kb_global));
-            }
-        }
+        out.push(Instruction::GlobalGet(self.kb_global));
         out.push(Instruction::LocalTee(self.kb_addr_local));
     }
 
@@ -1994,8 +2183,11 @@ impl<'m> FuncEmitter<'m> {
                 out.push(Instruction::BrTable(mapped.into(), default_t));
             }
             other => {
-                let inst = reencode::utils::instruction(&mut PassThroughReencoder, other.clone())
-                    .map_err(|e| PostlinkError::Reencode(format!("{e:?}")))?;
+                let inst = reencode::utils::instruction(
+                    &mut RemapReencoder(self.index_map),
+                    other.clone(),
+                )
+                .map_err(reencode_error)?;
                 out.push(inst);
             }
         }
@@ -2149,6 +2341,14 @@ impl<'m> FuncEmitter<'m> {
                 // table index must also survive so rewind dispatches to the same callee.
                 // Direct/indirect call parameters are overwritten by the rewinding callee's
                 // prologue (or ignored by the fork trampoline), so they use scratch locals.
+                // A callee that is re-entered during rewind restores its scalar parameters
+                // from its own frame. It cannot restore a reference, and the caller no longer
+                // has one to pass, so such a call cannot be a fork site.
+                if param_tys.iter().any(|&ty| !is_savable_scalar(ty)) {
+                    return Err(PostlinkError::UnsupportedForkConstruct(
+                        "reference-typed argument to a call that can reach fork".into(),
+                    ));
+                }
                 let below_locals = self.borrow_locals(below_tys, true)?;
                 let param_locals = self.borrow_locals(param_tys, false)?;
                 let table_idx_locals = self.borrow_locals(table_idx_tys, true)?;
@@ -2411,19 +2611,10 @@ impl<'m> FuncEmitter<'m> {
         plan: &mut PlannedScope<'m>,
         out: &mut Vec<Instruction<'m>>,
     ) -> Result<(), PostlinkError> {
-        if !plan.param_locals.is_empty() {
-            // Drain incoming block params: store into param_locals if running normally, else drop.
-            out.push(Instruction::LocalGet(self.rewind_site_local));
-            out.push(Instruction::I32Eqz);
-            out.push(Instruction::If(EncBlockType::Empty));
-            for &loc in plan.param_locals.iter().rev() {
-                out.push(Instruction::LocalSet(loc));
-            }
-            out.push(Instruction::Else);
-            for _ in &plan.param_locals {
-                out.push(Instruction::Drop);
-            }
-            out.push(Instruction::End);
+        // Drain the scope's incoming parameters into their locals. During rewind they are
+        // placeholder values and the locals are scratch, so storing them is harmless.
+        for &loc in plan.param_locals.iter().rev() {
+            out.push(Instruction::LocalSet(loc));
         }
 
         for step in &mut plan.steps {
@@ -2715,11 +2906,143 @@ struct ForkRewriter<'m> {
     /// Map from imported fork syscall function index -> synthesized trampoline function index.
     trampolines: BTreeMap<u32, u32>,
     trampoline_list: Vec<(u32, u32)>, // (import_func_idx, type_idx)
-    kb_mode: KbMode,
+    /// Index of `submilli.__kernel_block` in the rewritten index space. Only read when
+    /// `instrument` is set.
+    kb_global: u32,
+    /// Whether fork instrumentation is being applied (and the target header flag set).
+    instrument: bool,
+    plan: IndexPlan,
+    index_map: IndexMap,
 }
 
 impl<'m> Reencode for ForkRewriter<'m> {
     type Error = PostlinkError;
+
+    fn function_index(&mut self, func: u32) -> Result<u32, reencode::Error<Self::Error>> {
+        self.index_map
+            .func(func)
+            .map_err(reencode::Error::UserError)
+    }
+
+    fn global_index(&mut self, global: u32) -> Result<u32, reencode::Error<Self::Error>> {
+        self.index_map
+            .global(global)
+            .map_err(reencode::Error::UserError)
+    }
+
+    fn parse_type_section(
+        &mut self,
+        types: &mut TypeSection,
+        section: TypeSectionReader<'_>,
+    ) -> Result<(), reencode::Error<Self::Error>> {
+        reencode::utils::parse_type_section(self, types, section)?;
+        for fty in &self.plan.types {
+            let mut params = Vec::with_capacity(fty.params().len());
+            for &ty in fty.params() {
+                params.push(enc_valtype(ty).map_err(reencode::Error::UserError)?);
+            }
+            let mut results = Vec::with_capacity(fty.results().len());
+            for &ty in fty.results() {
+                results.push(enc_valtype(ty).map_err(reencode::Error::UserError)?);
+            }
+            types.ty().function(params, results);
+        }
+        Ok(())
+    }
+
+    fn parse_import_section(
+        &mut self,
+        imports: &mut ImportSection,
+        section: ImportSectionReader<'_>,
+    ) -> Result<(), reencode::Error<Self::Error>> {
+        reencode::utils::parse_import_section(self, imports, section)?;
+        // Appended at the end of the section: each lands after every existing import of its
+        // kind, which is what `IndexMap` assumes.
+        for imp in &self.plan.func_imports {
+            imports.import(&imp.module, &imp.name, EntityType::Function(imp.type_idx));
+        }
+        for imp in &self.plan.global_imports {
+            imports.import(
+                &imp.module,
+                &imp.name,
+                EntityType::Global(EncGlobalType {
+                    val_type: enc_valtype(imp.ty).map_err(reencode::Error::UserError)?,
+                    mutable: imp.mutable,
+                    shared: false,
+                }),
+            );
+        }
+        Ok(())
+    }
+
+    fn parse_custom_name_subsection(
+        &mut self,
+        names: &mut NameSection,
+        section: Name<'_>,
+    ) -> Result<(), reencode::Error<Self::Error>> {
+        match section {
+            // Function and global names are kept, translated to the rewritten indices, and
+            // extended with names for what the rewrite added. Entries stay in index order.
+            Name::Function(map) => {
+                let mut out = NameMap::new();
+                let mut added_written = false;
+                for naming in map {
+                    let naming = naming?;
+                    if !added_written && naming.index >= self.index_map.orig_func_imports {
+                        self.name_added_func_imports(&mut out)?;
+                        added_written = true;
+                    }
+                    out.append(self.function_index(naming.index)?, naming.name);
+                }
+                if !added_written {
+                    self.name_added_func_imports(&mut out)?;
+                }
+                let first_trampoline = self
+                    .info
+                    .num_imported_funcs()
+                    .checked_add(u32::try_from(self.info.defined_func_types.len()).map_err(
+                        |_| reencode::Error::UserError(PostlinkError::InvalidIndex("def count")),
+                    )?)
+                    .ok_or(reencode::Error::UserError(PostlinkError::InvalidIndex(
+                        "trampoline base",
+                    )))?;
+                for (k, &(import_idx, _)) in self.trampoline_list.clone().iter().enumerate() {
+                    let orig_idx = u32::try_from(k)
+                        .ok()
+                        .and_then(|k| first_trampoline.checked_add(k))
+                        .ok_or(reencode::Error::UserError(PostlinkError::InvalidIndex(
+                            "trampoline name",
+                        )))?;
+                    let import_name = usize::try_from(import_idx)
+                        .ok()
+                        .and_then(|i| self.info.imported_funcs.get(i))
+                        .map_or("fork", |imp| imp.name.as_str());
+                    let name = format!("__postlink_fork_trampoline.{import_name}");
+                    out.append(self.function_index(orig_idx)?, &name);
+                }
+                names.functions(&out);
+                Ok(())
+            }
+            Name::Global(map) => {
+                let mut out = NameMap::new();
+                let mut added_written = false;
+                for naming in map {
+                    let naming = naming?;
+                    if !added_written && naming.index >= self.index_map.orig_global_imports {
+                        self.name_added_global_imports(&mut out)?;
+                        added_written = true;
+                    }
+                    out.append(self.global_index(naming.index)?, naming.name);
+                }
+                if !added_written {
+                    self.name_added_global_imports(&mut out)?;
+                }
+                names.globals(&out);
+                Ok(())
+            }
+            other => reencode::utils::parse_custom_name_subsection(self, names, other),
+        }
+    }
 
     fn parse_function_section(
         &mut self,
@@ -2774,23 +3097,9 @@ impl<'m> Reencode for ForkRewriter<'m> {
         module: &mut Module,
         section: CustomSectionReader<'_>,
     ) -> Result<(), reencode::Error<Self::Error>> {
-        if section.name() == "name" {
-            // Preserve module name (`--soname=...` for shared libraries) while dropping
-            // function/local debug names invalidated by synthetic trampolines.
-            let mut names = NameSection::new();
-            let mut has_module_name = false;
-            let reader = NameSectionReader::new(BinaryReader::new(section.data(), 0));
-            for sub in reader {
-                if let Ok(Name::Module { name, .. }) = sub {
-                    names.module(name);
-                    has_module_name = true;
-                }
-            }
-            if has_module_name {
-                module.section(&names);
-            }
-            return Ok(());
-        }
+        // The `name` section falls through to the default handling, which re-emits it through
+        // `parse_custom_name_subsection` above. Other custom sections, DWARF included, are
+        // copied byte for byte: code offsets inside DWARF are not updated.
         if section.name() == FORK_EXPORTS_SECTION_NAME {
             return Ok(());
         }
@@ -2801,7 +3110,9 @@ impl<'m> Reencode for ForkRewriter<'m> {
                 profile: TARGET_PROFILE_WASM64_MUSL,
                 flags: 0,
             });
-            hdr.flags |= TargetHeader::FLAG_FORK_INSTRUMENTED;
+            if self.instrument {
+                hdr.flags |= TargetHeader::FLAG_FORK_INSTRUMENTED;
+            }
             let encoded = hdr.encode();
             module.section(&CustomSection {
                 name: TARGET_SECTION_NAME.into(),
@@ -2843,6 +3154,38 @@ impl<'m> Reencode for ForkRewriter<'m> {
 }
 
 impl<'m> ForkRewriter<'m> {
+    fn name_added_func_imports(
+        &self,
+        out: &mut NameMap,
+    ) -> Result<(), reencode::Error<PostlinkError>> {
+        for (k, imp) in self.plan.func_imports.iter().enumerate() {
+            let idx = u32::try_from(k)
+                .ok()
+                .and_then(|k| self.index_map.orig_func_imports.checked_add(k))
+                .ok_or(reencode::Error::UserError(PostlinkError::InvalidIndex(
+                    "added import name",
+                )))?;
+            out.append(idx, &imp.name);
+        }
+        Ok(())
+    }
+
+    fn name_added_global_imports(
+        &self,
+        out: &mut NameMap,
+    ) -> Result<(), reencode::Error<PostlinkError>> {
+        for (k, imp) in self.plan.global_imports.iter().enumerate() {
+            let idx = u32::try_from(k)
+                .ok()
+                .and_then(|k| self.index_map.orig_global_imports.checked_add(k))
+                .ok_or(reencode::Error::UserError(PostlinkError::InvalidIndex(
+                    "added global name",
+                )))?;
+            out.append(idx, &imp.name);
+        }
+        Ok(())
+    }
+
     fn rewrite_defined_function(
         &self,
         func_idx: u32,
@@ -2875,7 +3218,12 @@ impl<'m> ForkRewriter<'m> {
         let (ast, end_poly) = tracker.parse_body(&ops)?;
         if list_fork_range(&ast).is_none() {
             // Unreachable dead call edge only; emit original body untouched via plain emitter.
-            let mut emitter = FuncEmitter::new(&all_locals, fty.results().to_vec(), self.kb_mode)?;
+            let mut emitter = FuncEmitter::new(
+                &all_locals,
+                fty.results().to_vec(),
+                self.kb_global,
+                self.index_map,
+            )?;
             emitter.added_locals.clear();
             let mut decls = Vec::new();
             for &ty in all_locals.get(fty.params().len()..).unwrap_or(&[]) {
@@ -2895,7 +3243,12 @@ impl<'m> ForkRewriter<'m> {
             .len()
             .checked_sub(fty.params().len())
             .ok_or(PostlinkError::InvalidIndex("declared locals"))?;
-        let mut emitter = FuncEmitter::new(&all_locals, fty.results().to_vec(), self.kb_mode)?;
+        let mut emitter = FuncEmitter::new(
+            &all_locals,
+            fty.results().to_vec(),
+            self.kb_global,
+            self.index_map,
+        )?;
         // Prepend original declared locals before synthetic locals in Function::new!
         let synth_locals = std::mem::take(&mut emitter.added_locals);
         for &ty in all_locals
@@ -2926,20 +3279,8 @@ impl<'m> ForkRewriter<'m> {
         let kb_local = param_count;
         let mut func = Function::new([(1, EncValType::I64)]);
 
-        match self.kb_mode {
-            KbMode::StaticTls {
-                tls_base_global,
-                kb_offset_global,
-            } => {
-                func.instruction(&Instruction::GlobalGet(tls_base_global))
-                    .instruction(&Instruction::GlobalGet(kb_offset_global))
-                    .instruction(&Instruction::I64Add);
-            }
-            KbMode::ImportedGlobal(kb_global) => {
-                func.instruction(&Instruction::GlobalGet(kb_global));
-            }
-        }
-        func.instruction(&Instruction::LocalTee(kb_local))
+        func.instruction(&Instruction::GlobalGet(self.kb_global))
+            .instruction(&Instruction::LocalTee(kb_local))
             .instruction(&Instruction::I32Load(memarg_64(
                 kernel_block::STATE_OFFSET,
                 2,
@@ -2968,7 +3309,7 @@ impl<'m> ForkRewriter<'m> {
         for p in 0..param_count {
             func.instruction(&Instruction::LocalGet(p));
         }
-        func.instruction(&Instruction::Call(import_func_idx))
+        func.instruction(&Instruction::Call(self.index_map.func(import_func_idx)?))
             .instruction(&Instruction::End)
             .instruction(&Instruction::End);
         Ok(func)
@@ -3027,23 +3368,78 @@ pub fn rewrite_module_with_paths(
         ));
     }
 
-    let kb_mode = if let Some(kb_global) = info.imported_kb_global {
-        KbMode::ImportedGlobal(kb_global)
-    } else {
-        let tls_base_global = info
-            .tls_base_global
-            .ok_or(PostlinkError::MissingGlobalExport("__tls_base"))?;
-        let kb_offset_global = info
-            .kb_offset_global
-            .ok_or(PostlinkError::MissingGlobalExport(
-                "__submilli_kernel_block",
-            ))?;
-        KbMode::StaticTls {
-            tls_base_global,
-            kb_offset_global,
-        }
+    let out_bytes = apply_rewrite(
+        wasm,
+        &info,
+        &fork_funcs,
+        &fork_indirect_sigs,
+        IndexPlan::default(),
+        true,
+    )?;
+
+    Ok((
+        out_bytes,
+        PostlinkStats {
+            defined_functions,
+            fork_reachable_functions: fork_defined_count,
+            instrumented: true,
+        },
+    ))
+}
+
+/// Re-encode `wasm` with `plan`'s additions and, when `instrument` is set, with fork
+/// instrumentation of `fork_funcs`.
+///
+/// With `instrument` unset the fork sets must be empty; the module is then only re-encoded
+/// with the appended imports and types, every index translated.
+fn apply_rewrite(
+    wasm: &[u8],
+    info: &ModuleInfo,
+    fork_funcs: &BTreeSet<u32>,
+    fork_indirect_sigs: &BTreeSet<FuncType>,
+    mut plan: IndexPlan,
+    instrument: bool,
+) -> Result<Vec<u8>, PostlinkError> {
+    let imp_count = info.num_imported_funcs();
+    let defined_functions = info.defined_func_types.len();
+
+    // The kernel block is reached through the imported global `submilli.__kernel_block` in
+    // every link mode (`docs/abi.md` section 6). A module that needs it and does not import
+    // it gets the import appended.
+    let mut kb_global = 0;
+    if instrument {
+        kb_global = if let Some(existing) = info.imported_kb_global {
+            existing
+        } else {
+            let added_before = u32::try_from(plan.global_imports.len())
+                .map_err(|_| PostlinkError::InvalidIndex("added globals"))?;
+            plan.global_imports.push(AddedGlobalImport {
+                module: SUBMILLI_MODULE.to_string(),
+                name: SUBMILLI_KERNEL_BLOCK_IMPORT.to_string(),
+                ty: ValType::I64,
+                mutable: true,
+            });
+            info.num_imported_globals
+                .checked_add(added_before)
+                .ok_or(PostlinkError::InvalidIndex("kernel block global"))?
+        };
+    }
+    if !info.has_import_section
+        && (!plan.func_imports.is_empty() || !plan.global_imports.is_empty())
+    {
+        return Err(PostlinkError::MissingImportSection);
+    }
+
+    let index_map = IndexMap {
+        orig_func_imports: imp_count,
+        added_func_imports: u32::try_from(plan.func_imports.len())
+            .map_err(|_| PostlinkError::InvalidIndex("added func imports"))?,
+        orig_global_imports: info.num_imported_globals,
+        added_global_imports: u32::try_from(plan.global_imports.len())
+            .map_err(|_| PostlinkError::InvalidIndex("added global imports"))?,
     };
 
+    // Trampolines are numbered in the original index space, after the last original function.
     let mut trampolines = BTreeMap::new();
     let mut trampoline_list = Vec::new();
     let mut next_func_idx = imp_count
@@ -3053,35 +3449,37 @@ pub fn rewrite_module_with_paths(
         )
         .ok_or(PostlinkError::InvalidIndex("next_func_idx"))?;
 
-    for (idx, imp) in info.imported_funcs.iter().enumerate() {
-        if imp.is_process_fork {
-            let imp_u32 = u32::try_from(idx).map_err(|_| PostlinkError::InvalidIndex("imp"))?;
-            trampolines.insert(imp_u32, next_func_idx);
-            trampoline_list.push((imp_u32, imp.type_idx));
-            next_func_idx = next_func_idx
-                .checked_add(1)
-                .ok_or(PostlinkError::InvalidIndex("trampoline idx"))?;
+    if instrument {
+        for (idx, imp) in info.imported_funcs.iter().enumerate() {
+            if imp.is_process_fork {
+                let imp_u32 = u32::try_from(idx).map_err(|_| PostlinkError::InvalidIndex("imp"))?;
+                trampolines.insert(imp_u32, next_func_idx);
+                trampoline_list.push((imp_u32, imp.type_idx));
+                next_func_idx = next_func_idx
+                    .checked_add(1)
+                    .ok_or(PostlinkError::InvalidIndex("trampoline idx"))?;
+            }
         }
     }
 
     let mut rewriter = ForkRewriter {
-        info: &info,
-        fork_funcs: &fork_funcs,
-        fork_indirect_sigs: &fork_indirect_sigs,
+        info,
+        fork_funcs,
+        fork_indirect_sigs,
         trampolines,
         trampoline_list,
-        kb_mode,
+        kb_global,
+        instrument,
+        plan,
+        index_map,
     };
 
     let mut out_mod = Module::new();
     rewriter
         .parse_core_module(&mut out_mod, Parser::new(0), wasm)
-        .map_err(|e| match e {
-            reencode::Error::UserError(ue) => ue,
-            other => PostlinkError::Reencode(format!("{other:?}")),
-        })?;
+        .map_err(reencode_error)?;
 
-    if info.has_dylink {
+    if instrument && info.has_dylink {
         let mut fork_exports_payload = String::new();
         for (name, func_idx) in &info.exported_funcs {
             if fork_funcs.contains(func_idx) {
@@ -3099,15 +3497,7 @@ pub fn rewrite_module_with_paths(
 
     let out_bytes = out_mod.finish();
     validate_wasm(&out_bytes)?;
-
-    Ok((
-        out_bytes,
-        PostlinkStats {
-            defined_functions,
-            fork_reachable_functions: fork_defined_count,
-            instrumented: true,
-        },
-    ))
+    Ok(out_bytes)
 }
 
 pub fn validate_wasm(wasm: &[u8]) -> Result<(), PostlinkError> {
@@ -3119,140 +3509,4 @@ pub fn validate_wasm(wasm: &[u8]) -> Result<(), PostlinkError> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{rewrite_module, PostlinkError};
-    use wasm_encoder::{
-        CodeSection, CustomSection, EntityType, ExportKind, ExportSection, Function,
-        FunctionSection, GlobalType, ImportSection, Instruction, MemoryType, Module, TypeSection,
-        ValType,
-    };
-    use wasmos_abi::syscalls::LINUX_MODULE;
-    use wasmos_abi::{
-        TargetHeader, SUBMILLI_KERNEL_BLOCK_IMPORT, SUBMILLI_MEMORY_IMPORT, SUBMILLI_MODULE,
-        TARGET_ABI_MAJOR, TARGET_ABI_MINOR, TARGET_PROFILE_WASM64_MUSL, TARGET_SECTION_NAME,
-    };
-    use wasmparser::{Parser, Payload};
-
-    fn build_fork_module(import_module: &str, target_payload: [u8; 16]) -> Vec<u8> {
-        let mut module = Module::new();
-
-        let mut types = TypeSection::new();
-        types.ty().function([], [ValType::I64]);
-        types.ty().function([], []);
-        module.section(&types);
-
-        let mut imports = ImportSection::new();
-        imports.import(
-            SUBMILLI_MODULE,
-            SUBMILLI_MEMORY_IMPORT,
-            MemoryType {
-                minimum: 1,
-                maximum: None,
-                memory64: true,
-                shared: false,
-                page_size_log2: None,
-            },
-        );
-        imports.import(
-            SUBMILLI_MODULE,
-            SUBMILLI_KERNEL_BLOCK_IMPORT,
-            GlobalType {
-                val_type: ValType::I64,
-                mutable: true,
-                shared: false,
-            },
-        );
-        imports.import(import_module, "SYS_fork", EntityType::Function(0));
-        module.section(&imports);
-
-        let mut funcs = FunctionSection::new();
-        funcs.function(1);
-        module.section(&funcs);
-
-        let mut exports = ExportSection::new();
-        exports.export("_start", ExportKind::Func, 1);
-        module.section(&exports);
-
-        let mut code = CodeSection::new();
-        let mut start = Function::new([]);
-        start.instruction(&Instruction::Call(0));
-        start.instruction(&Instruction::Drop);
-        start.instruction(&Instruction::End);
-        code.function(&start);
-        module.section(&code);
-
-        module.section(&CustomSection {
-            name: TARGET_SECTION_NAME.into(),
-            data: target_payload.as_slice().into(),
-        });
-
-        module.finish()
-    }
-
-    fn extract_target_header(wasm: &[u8]) -> Option<Vec<u8>> {
-        for payload in Parser::new(0).parse_all(wasm) {
-            if let Ok(Payload::CustomSection(sec)) = payload {
-                if sec.name() == TARGET_SECTION_NAME {
-                    return Some(sec.data().to_vec());
-                }
-            }
-        }
-        None
-    }
-
-    #[test]
-    fn rewrites_linux_fork_and_sets_v2_target_header_flag() -> Result<(), PostlinkError> {
-        let v2_header = TargetHeader {
-            major: TARGET_ABI_MAJOR,
-            minor: TARGET_ABI_MINOR,
-            profile: TARGET_PROFILE_WASM64_MUSL,
-            flags: 0,
-        };
-        let wasm = build_fork_module(LINUX_MODULE, v2_header.encode());
-        let (rewritten, stats) = rewrite_module(&wasm)?;
-        assert!(stats.instrumented);
-        assert_eq!(stats.fork_reachable_functions, 1);
-
-        let raw = extract_target_header(&rewritten).ok_or(PostlinkError::InvalidTargetHeader)?;
-        let decoded = TargetHeader::decode(&raw).map_err(|_| PostlinkError::InvalidTargetHeader)?;
-        assert_eq!(decoded.major, 2);
-        assert_eq!(decoded.minor, 0);
-        assert_eq!(decoded.profile, 0);
-        assert_eq!(decoded.flags, TargetHeader::FLAG_FORK_INSTRUMENTED);
-        // Verify v2 flags live at bytes 12..16 (reserved 9..12 stay zero).
-        assert_eq!(raw.get(9..12), Some(&[0_u8; 3][..]));
-        assert_eq!(
-            raw.get(12..16),
-            Some(&TargetHeader::FLAG_FORK_INSTRUMENTED.to_le_bytes()[..])
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn rejects_v1_target_header() {
-        let mut v1_payload = [0_u8; 16];
-        if let Some(prefix) = v1_payload.get_mut(0..6) {
-            prefix.copy_from_slice(b"smli\x01\x00");
-        }
-        let wasm = build_fork_module(LINUX_MODULE, v1_payload);
-        assert!(matches!(
-            rewrite_module(&wasm),
-            Err(PostlinkError::InvalidTargetHeader)
-        ));
-    }
-
-    #[test]
-    fn ignores_legacy_wali_fork_import() -> Result<(), PostlinkError> {
-        let v2_header = TargetHeader {
-            major: TARGET_ABI_MAJOR,
-            minor: TARGET_ABI_MINOR,
-            profile: TARGET_PROFILE_WASM64_MUSL,
-            flags: 0,
-        };
-        let wasm = build_fork_module("wali", v2_header.encode());
-        let (_out, stats) = rewrite_module(&wasm)?;
-        assert!(!stats.instrumented);
-        assert_eq!(stats.fork_reachable_functions, 0);
-        Ok(())
-    }
-}
+mod tests;
