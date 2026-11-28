@@ -8,6 +8,11 @@
 //! same order and leave the same data in memory, for every combination of "this fork returned
 //! in the parent" and "this fork returned in the child".
 //!
+//! The host also plays RV64 dynamic code (`docs/abi.md` section 12): the gates' imports,
+//! `submilli.dyncall_<sig>`, lead to a few fixed host routines that behave as machine code
+//! behind a function pointer would, including forking and calling back into Wasm. See
+//! [`dynamic_code`].
+//!
 //! No kernel is involved. Tests that boot the real kernel belong to the conformance runner.
 
 #![allow(
@@ -19,12 +24,15 @@
 )]
 
 use wasmos_abi::kernel_block as kb;
-use wasmos_abi::{TargetHeader, TARGET_SECTION_NAME};
-use wasmos_postlink::{rewrite_module, PostlinkError};
-use wasmparser::{Name, NameSectionReader, Parser, Payload};
+use wasmos_abi::{TargetHeader, DYN_BASE, TARGET_SECTION_NAME};
+use wasmos_postlink::{
+    dyncall_report, rewrite_module, rewrite_module_with_options, ForkClass, PostlinkError,
+    PostlinkOptions,
+};
+use wasmparser::{Name, NameSectionReader, Parser, Payload, TypeRef};
 use wasmtime::{
-    Caller, Config, Engine, Global, GlobalType, Linker, Memory, MemoryType, Module, Mutability,
-    Store, Val, ValType,
+    Caller, Config, Engine, Extern, ExternType, Global, GlobalType, Linker, Memory, MemoryType,
+    Module, Mutability, Ref, Store, Val, ValType,
 };
 
 const PAGES: u64 = 4;
@@ -38,6 +46,8 @@ const CHILD_RESULT: i64 = 0;
 
 struct Host {
     instrumented: bool,
+    /// Whether `test.dyn` hands out addresses of dynamic code or table indices.
+    dynamic: bool,
     decisions: Vec<i64>,
     forks: usize,
     log: Vec<i64>,
@@ -71,14 +81,144 @@ fn read_u64(mem: Memory, store: &Store<Host>, addr: u64) -> u64 {
     u64::from_le_bytes(mem.data(store)[a..a + 8].try_into().unwrap())
 }
 
+fn kb_u32(caller: &Caller<'_, Host>, memory: Memory, off: u64) -> u32 {
+    let a = usize::try_from(KB_ADDR + off).unwrap();
+    u32::from_le_bytes(memory.data(caller)[a..a + 4].try_into().unwrap())
+}
+
+fn kb_u64(caller: &Caller<'_, Host>, memory: Memory, off: u64) -> u64 {
+    let a = usize::try_from(KB_ADDR + off).unwrap();
+    u64::from_le_bytes(memory.data(caller)[a..a + 8].try_into().unwrap())
+}
+
+fn kb_write(caller: &mut Caller<'_, Host>, memory: Memory, off: u64, bytes: &[u8]) {
+    let a = usize::try_from(KB_ADDR + off).unwrap();
+    memory.write(caller, a, bytes).unwrap();
+}
+
+/// The interpreter's record in the frame buffer (`docs/arch.md` section 8.7): here, just the
+/// one register the routines below need back.
+fn push_record(caller: &mut Caller<'_, Host>, memory: Memory, x: i64) {
+    let top = kb_u64(caller, memory, kb::FRAME_BUF_TOP_OFFSET);
+    assert!(top + 8 <= FRAME_BUF_END, "frame buffer overflow");
+    memory
+        .write(
+            &mut *caller,
+            usize::try_from(top).unwrap(),
+            &x.to_le_bytes(),
+        )
+        .unwrap();
+    kb_write(
+        caller,
+        memory,
+        kb::FRAME_BUF_TOP_OFFSET,
+        &(top + 8).to_le_bytes(),
+    );
+}
+
+fn pop_record(caller: &mut Caller<'_, Host>, memory: Memory) -> i64 {
+    let top = kb_u64(caller, memory, kb::FRAME_BUF_TOP_OFFSET) - 8;
+    assert!(top >= FRAME_BUF_START, "no record to pop");
+    let a = usize::try_from(top).unwrap();
+    let x = i64::from_le_bytes(memory.data(&*caller)[a..a + 8].try_into().unwrap());
+    kb_write(caller, memory, kb::FRAME_BUF_TOP_OFFSET, &top.to_le_bytes());
+    x
+}
+
+/// Table slot of the Wasm function that [`DYN_CALLS_BACK`] calls.
+const CALLBACK_SLOT: u64 = 5;
+/// The three pieces of "RV64 code" the host knows, all `i64 -> i64`. `test.dyn(k)` returns
+/// the address of routine `k`.
+const DYN_ADDS: i64 = 1;
+const DYN_FORKS: i64 = 2;
+const DYN_CALLS_BACK: i64 = 3;
+
+fn dyn_address(routine: i64) -> i64 {
+    i64::try_from(DYN_BASE).unwrap() + 16 * routine
+}
+
+/// The host as the RV64 interpreter, entered through a gate's `submilli.dyncall_j_j`.
+///
+/// - [`DYN_ADDS`]: logs 111 and returns `x + 1000`.
+/// - [`DYN_FORKS`]: forks with a raw `ecall` and returns `x * 10 + fork()`.
+/// - [`DYN_CALLS_BACK`]: returns `table[CALLBACK_SLOT](x, x + 1) + 7`.
+///
+/// Each fixture has a Wasm function that does the same, for the reference run.
+///
+/// The interpreter takes part in a fork as `docs/arch.md` section 8.7 says. When it has to
+/// unwind it saves what it needs in the frame buffer and returns to its Wasm caller. That
+/// caller, being instrumented, calls the gate again during rewind with the original target
+/// and unspecified arguments; the interpreter then takes everything from its record.
+fn dynamic_code(caller: &mut Caller<'_, Host>, memory: Memory, target: i64, x: i64) -> i64 {
+    assert!(caller.data().instrumented || target != dyn_address(DYN_FORKS));
+    let rewinding = kb_u32(caller, memory, kb::STATE_OFFSET) == kb::STATE_REWINDING;
+    let x = if rewinding {
+        pop_record(caller, memory)
+    } else {
+        x
+    };
+
+    if target == dyn_address(DYN_ADDS) {
+        assert!(!rewinding, "a routine that cannot fork was rewound into");
+        caller.data_mut().log.push(111);
+        x + 1000
+    } else if target == dyn_address(DYN_FORKS) {
+        if rewinding {
+            // The innermost frame: the fork is complete.
+            kb_write(
+                caller,
+                memory,
+                kb::STATE_OFFSET,
+                &kb::STATE_RUNNING.to_le_bytes(),
+            );
+            let result = kb_u64(caller, memory, kb::FORK_RESULT_OFFSET);
+            x * 10 + i64::from_le_bytes(result.to_le_bytes())
+        } else {
+            kb_write(
+                caller,
+                memory,
+                kb::STATE_OFFSET,
+                &kb::STATE_UNWINDING.to_le_bytes(),
+            );
+            push_record(caller, memory, x);
+            0
+        }
+    } else if target == dyn_address(DYN_CALLS_BACK) {
+        let Some(Extern::Table(table)) = caller.get_export("__indirect_function_table") else {
+            panic!("the function table is not exported");
+        };
+        let Some(Ref::Func(Some(callee))) = table.get(&mut *caller, CALLBACK_SLOT) else {
+            panic!("no function in the callback slot");
+        };
+        let mut out = [Val::I64(0)];
+        // During rewind these arguments are stale too; the callee restores its own.
+        callee
+            .call(&mut *caller, &[Val::I64(x), Val::I64(x + 1)], &mut out)
+            .unwrap();
+        if kb_u32(caller, memory, kb::STATE_OFFSET) == kb::STATE_UNWINDING {
+            push_record(caller, memory, x);
+            return 0;
+        }
+        out[0].unwrap_i64() + 7
+    } else {
+        panic!("call to unknown dynamic code at {target:#x}");
+    }
+}
+
 /// Run `_start` to completion, driving the fork protocol when `instrumented`.
 fn run(wasm: &[u8], decisions: &[i64], instrumented: bool) -> Outcome {
+    run_with(wasm, decisions, instrumented, false)
+}
+
+/// [`run`], with `test.dyn` handing out addresses of dynamic code when `dynamic`.
+fn run_with(wasm: &[u8], decisions: &[i64], instrumented: bool, dynamic: bool) -> Outcome {
     let engine = engine();
     let module = Module::new(&engine, wasm).unwrap();
     let mut store = Store::new(
         &engine,
         Host {
             instrumented,
+            dynamic,
             decisions: decisions.to_vec(),
             forks: 0,
             log: Vec::new(),
@@ -117,6 +257,38 @@ fn run(wasm: &[u8], decisions: &[i64], instrumented: bool) -> Outcome {
             caller.data_mut().log.push(v);
         })
         .unwrap();
+    linker
+        .func_wrap("test", "dyn", |caller: Caller<'_, Host>, routine: i64| {
+            if caller.data().dynamic {
+                dyn_address(routine)
+            } else {
+                routine
+            }
+        })
+        .unwrap();
+    // The gates' imports. Only `i64 -> i64` has dynamic code behind it here.
+    for import in module.imports() {
+        let ExternType::Func(ty) = import.ty() else {
+            continue;
+        };
+        if import.module() != "submilli" || !import.name().starts_with("dyncall_") {
+            continue;
+        }
+        let name = import.name().to_string();
+        linker
+            .func_new(
+                "submilli",
+                import.name(),
+                ty,
+                move |mut caller, args, out| {
+                    assert_eq!(name, "dyncall_j_j", "no dynamic code with this signature");
+                    let (x, target) = (args[0].unwrap_i64(), args[1].unwrap_i64());
+                    out[0] = Val::I64(dynamic_code(&mut caller, memory, target, x));
+                    Ok(())
+                },
+            )
+            .unwrap();
+    }
     linker
         .func_wrap(
             "linux",
@@ -764,4 +936,445 @@ fn signal_poll_is_a_barrier_for_fork_reachability() {
     assert_eq!(stats.fork_reachable_functions, 2);
     // And the program still behaves the same through a fork.
     let _ = differential(&wasm, 1);
+}
+
+// ---- dynamic-call gates ---------------------------------------------------------------------
+
+fn header_flags(wasm: &[u8]) -> Option<u32> {
+    for payload in Parser::new(0).parse_all(wasm) {
+        if let Payload::CustomSection(sec) = payload.unwrap() {
+            if sec.name() == TARGET_SECTION_NAME {
+                return Some(TargetHeader::decode(sec.data()).unwrap().flags);
+            }
+        }
+    }
+    None
+}
+
+fn function_imports(wasm: &[u8]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for payload in Parser::new(0).parse_all(wasm) {
+        if let Payload::ImportSection(reader) = payload.unwrap() {
+            for import in reader.into_imports() {
+                let import = import.unwrap();
+                if matches!(import.ty, TypeRef::Func(_)) {
+                    out.push((import.module.to_string(), import.name.to_string()));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn dyncall_imports(wasm: &[u8]) -> Vec<String> {
+    function_imports(wasm)
+        .into_iter()
+        .filter(|(module, _)| module == "submilli")
+        .map(|(_, name)| name)
+        .collect()
+}
+
+const MAY_FORK: PostlinkOptions = PostlinkOptions {
+    dyncall_may_fork: true,
+};
+
+/// A fixture that calls function pointers obtained from `test.dyn`.
+///
+/// The reference module has Wasm functions in table slots 1 to 3 that do what the host's
+/// dynamic routines do, and `test.dyn(k)` returns `k`. The module under test has those slots
+/// empty and gets the routines' addresses instead. `rest` is the same in both.
+fn dyn_fixture(reference: bool, rest: &str) -> Vec<u8> {
+    let stand_ins = if reference {
+        r#"(elem (table $t) (i64.const 1) func $adds $forks $calls_back)
+           (func $adds (type $j_j)
+             (call $log (i64.const 111))
+             (i64.add (local.get 0) (i64.const 1000)))
+           (func $forks (type $j_j)
+             (i64.add (i64.mul (local.get 0) (i64.const 10)) (call $fork)))
+           (func $calls_back (type $j_j)
+             (i64.add
+               (call_indirect $t (type $jj_j)
+                 (local.get 0) (i64.add (local.get 0) (i64.const 1)) (i64.const 5))
+               (i64.const 7)))"#
+    } else {
+        ""
+    };
+    fixture(
+        r#"(import "test" "dyn" (func $dyn (param i64) (result i64)))"#,
+        &format!(
+            r#"(type $j_j (func (param i64) (result i64)))
+               (type $jj_j (func (param i64 i64) (result i64)))
+               (table $t i64 8 8 funcref)
+               {stand_ins}
+               {rest}"#
+        ),
+    )
+}
+
+/// Rewrite the module under test with `options` and compare it, with dynamic code behind its
+/// function pointers, against the reference module for every decision vector.
+fn dyn_differential(rest: &str, forks: usize, options: PostlinkOptions) -> Vec<u8> {
+    let reference = dyn_fixture(true, rest);
+    let (rewritten, _) =
+        rewrite_module_with_options(&dyn_fixture(false, rest), &[], options).unwrap();
+    for bits in 0..(1_u32 << forks) {
+        let decisions: Vec<i64> = (0..forks)
+            .map(|i| {
+                if bits & (1 << i) == 0 {
+                    PARENT_RESULT
+                } else {
+                    CHILD_RESULT
+                }
+            })
+            .collect();
+        let expected = run(&reference, &decisions, false);
+        let instrumented =
+            header_flags(&rewritten).unwrap() & TargetHeader::FLAG_FORK_INSTRUMENTED != 0;
+        let actual = run_with(&rewritten, &decisions, instrumented, true);
+        assert_eq!(expected.forks, forks, "reference run fork count");
+        assert_eq!(actual.forks, forks, "fork count, decisions {decisions:?}");
+        assert_eq!(
+            actual.log, expected.log,
+            "call log, decisions {decisions:?}"
+        );
+        assert!(
+            actual.data == expected.data,
+            "memory differs, decisions {decisions:?}"
+        );
+    }
+    rewritten
+}
+
+/// A pointer at or above `DYN_BASE` goes to the bridge and one below it to the table, through
+/// the same call site, in a module that has nothing to do with `fork`.
+#[test]
+fn gate_sends_dynamic_targets_to_the_bridge() {
+    let rest = r#"(elem (table $t) (i64.const 4) func $double)
+           (func $double (type $j_j) (i64.mul (local.get 0) (i64.const 2)))
+           (func $apply (param $f i64) (param $x i64) (result i64)
+             (call_indirect $t (type $j_j) (local.get $x) (local.get $f)))
+           (func $start
+             (call $put (i64.const 0) (call $apply (i64.const 4) (i64.const 21)))
+             (call $put (i64.const 1) (call $apply (call $dyn (i64.const 1)) (i64.const 21))))"#;
+    let (rewritten, stats) =
+        rewrite_module_with_options(&dyn_fixture(false, rest), &[], PostlinkOptions::default())
+            .unwrap();
+    assert!(!stats.instrumented);
+    assert_eq!((stats.gates, stats.gated_calls), (1, 1));
+    assert_eq!(stats.fork_class, Some(ForkClass::CannotFork));
+    assert_eq!(dyncall_imports(&rewritten), ["dyncall_j_j"]);
+    assert_eq!(header_flags(&rewritten), Some(0));
+    let _ = dyn_differential(rest, 0, PostlinkOptions::default());
+}
+
+/// Gates are named after the signature, one per signature however many sites call it, and a
+/// signature the bridge cannot carry gets a gate without an import.
+#[test]
+fn one_gate_per_signature_named_as_the_abi_says() {
+    let wasm = fixture(
+        "",
+        r#"(type $v_v (func))
+           (type $i_jji (func (param i64 i64 i32) (result i32)))
+           (type $d_fd (func (param f32 f64) (result f64)))
+           (type $two (func (result i64 i64)))
+           (type $vec (func (param v128)))
+           (table $t i64 8 8 funcref)
+           (func $start
+             (call_indirect $t (type $v_v) (i64.const 2))
+             (call_indirect $t (type $v_v) (i64.const 3))
+             (drop (call_indirect $t (type $i_jji)
+               (i64.const 1) (i64.const 2) (i32.const 3) (i64.const 2)))
+             (drop (call_indirect $t (type $d_fd) (f32.const 1) (f64.const 2) (i64.const 2)))
+             (call_indirect $t (type $two) (i64.const 2)) (drop) (drop)
+             (call_indirect $t (type $vec) (v128.const i64x2 0 0) (i64.const 2)))"#,
+    );
+    let (rewritten, stats) = rewrite_module(&wasm).unwrap();
+    assert_eq!((stats.gates, stats.gated_calls), (5, 6));
+    let mut imports = dyncall_imports(&rewritten);
+    imports.sort();
+    assert_eq!(imports, ["dyncall_d_fd", "dyncall_i_jji", "dyncall_v_v"]);
+    let (funcs, _) = function_and_global_names(&rewritten);
+    let gates = funcs
+        .iter()
+        .filter(|(_, name)| name.starts_with("__postlink_gate."))
+        .count();
+    assert_eq!(gates, 5);
+    assert!(funcs.iter().any(|(_, n)| n == "__postlink_gate.i_jji"));
+}
+
+/// A signature without a bridge still works for table targets and traps for dynamic ones.
+#[test]
+fn signature_without_a_bridge_traps_for_dynamic_targets() {
+    let module = |target: &str| {
+        fixture(
+            "",
+            &format!(
+                r#"(type $two (func (param i64) (result i64 i64)))
+                   (table $t i64 4 4 funcref)
+                   (elem (table $t) (i64.const 2) func $pair)
+                   (func $pair (type $two) (local.get 0) (i64.add (local.get 0) (i64.const 1)))
+                   (func $start
+                     (call_indirect $t (type $two) (i64.const 40) (i64.const {target}))
+                     (call $put (i64.const 1))
+                     (call $put (i64.const 0)))"#
+            ),
+        )
+    };
+    let (table_call, _) = rewrite_module(&module("2")).unwrap();
+    assert!(dyncall_imports(&table_call).is_empty());
+    assert_eq!(
+        run(&table_call, &[], false),
+        run(&module("2"), &[], false),
+        "a table target behaves as before"
+    );
+
+    let (dynamic_call, _) = rewrite_module(&module("0x1000040")).unwrap();
+    let engine = engine();
+    let compiled = Module::new(&engine, &dynamic_call).unwrap();
+    let mut store = Store::new(
+        &engine,
+        Host {
+            instrumented: false,
+            dynamic: true,
+            decisions: Vec::new(),
+            forks: 0,
+            log: Vec::new(),
+        },
+    );
+    let memory = Memory::new(&mut store, MemoryType::new64(PAGES, None)).unwrap();
+    let mut linker: Linker<Host> = Linker::new(&engine);
+    linker.define(&store, "submilli", "memory", memory).unwrap();
+    linker
+        .func_wrap("linux", "SYS_fork", || -> i64 { 0 })
+        .unwrap();
+    linker.func_wrap("test", "log", |_: i64| {}).unwrap();
+    let instance = linker.instantiate(&mut store, &compiled).unwrap();
+    let start = instance
+        .get_typed_func::<(), ()>(&mut store, "_start")
+        .unwrap();
+    let trap = start.call(&mut store, ()).unwrap_err();
+    assert_eq!(
+        trap.downcast_ref::<wasmtime::Trap>(),
+        Some(&wasmtime::Trap::UnreachableCodeReached)
+    );
+}
+
+/// A tail call through a gate is still a tail call: a million of them fit in the stack.
+#[test]
+fn tail_call_through_a_gate_runs_in_constant_stack() {
+    check_no_fork(
+        r#"(type $count (func (param i64 i64) (result i64)))
+           (table $t i64 4 4 funcref)
+           (elem (table $t) (i64.const 2) func $down)
+           (func $down (type $count)
+             (if (i64.eqz (local.get 0)) (then (return (local.get 1))))
+             (return_call_indirect $t (type $count)
+               (i64.sub (local.get 0) (i64.const 1))
+               (i64.add (local.get 1) (i64.const 3))
+               (i64.const 2)))
+           (func $start
+             (call $put (i64.const 0)
+               (call_indirect $t (type $count) (i64.const 1000000) (i64.const 0) (i64.const 2))))"#,
+    );
+}
+
+/// Run a fixture that never forks before and after rewriting; it must behave the same.
+fn check_no_fork(body: &str) {
+    let wasm = fixture("", body);
+    let (rewritten, stats) = rewrite_module(&wasm).unwrap();
+    assert!(!stats.instrumented);
+    assert!(stats.gates > 0, "fixture has no indirect call");
+    assert_eq!(run(&rewritten, &[], false), run(&wasm, &[], false));
+}
+
+/// Running the tool on its own output adds nothing: gates are recognised and left alone.
+#[test]
+fn rewriting_a_gated_module_again_changes_nothing() {
+    let wasm = fixture(
+        "",
+        r#"(type $j_j (func (param i64) (result i64)))
+           (type $two (func (result i64 i64)))
+           (table $t i64 4 4 funcref)
+           (elem (table $t) (i64.const 2) func $double)
+           (func $double (type $j_j) (i64.mul (local.get 0) (i64.const 2)))
+           (func $start
+             (call $put (i64.const 0) (call_indirect $t (type $j_j) (i64.const 4) (i64.const 2)))
+             (if (i64.eqz (i64.const 1))
+               (then (call_indirect $t (type $two) (i64.const 3)) (drop) (drop))))"#,
+    );
+    let (once, first) = rewrite_module(&wasm).unwrap();
+    assert_eq!(first.gates, 2);
+    let (twice, second) = rewrite_module(&once).unwrap();
+    assert_eq!(second.gates, 0);
+    assert_eq!(twice, once);
+}
+
+#[test]
+fn function_table_with_32_bit_indices_is_rejected() {
+    let wasm = fixture(
+        "",
+        r#"(type $v_v (func))
+           (table $t 4 4 funcref)
+           (func $start (call_indirect $t (type $v_v) (i32.const 2)))"#,
+    );
+    assert!(matches!(
+        rewrite_module(&wasm),
+        Err(PostlinkError::FunctionTableIndexType)
+    ));
+}
+
+/// RV64 code that forks with a raw `ecall`. Nothing in the Wasm module reaches `fork`, so
+/// only `--dyncall-may-fork` makes the frames above the gate able to unwind.
+#[test]
+fn fork_by_dynamic_code_under_dyncall_may_fork() {
+    let rest = r#"(func $apply (param $f i64) (param $x i64) (result i64)
+             (local $kept i64)
+             (local.set $kept (i64.mul (local.get $x) (i64.const 3)))
+             (i64.add
+               (call_indirect $t (type $j_j) (local.get $x) (local.get $f))
+               (local.get $kept)))
+           (func $start
+             (call $put (i64.const 0) (call $apply (call $dyn (i64.const 2)) (i64.const 6)))
+             (call $put (i64.const 1) (call $apply (call $dyn (i64.const 1)) (i64.const 6))))"#;
+
+    let (plain, stats) =
+        rewrite_module_with_options(&dyn_fixture(false, rest), &[], PostlinkOptions::default())
+            .unwrap();
+    assert!(!stats.instrumented, "nothing here reaches fork by itself");
+    assert_eq!(stats.fork_class, Some(ForkClass::CannotFork));
+    assert_eq!(header_flags(&plain), Some(0));
+
+    let rewritten = dyn_differential(rest, 1, MAY_FORK);
+    assert_eq!(
+        header_flags(&rewritten),
+        Some(TargetHeader::FLAG_FORK_INSTRUMENTED | TargetHeader::FLAG_DYNCALL_MAY_FORK)
+    );
+}
+
+/// `wasm-ld --dyncall-may-fork` sets the flag in the header it writes; a module that arrives
+/// with it is rewritten as if the option had been given here.
+#[test]
+fn flag_set_by_the_linker_turns_the_option_on() {
+    let rest = r#"(func $start
+             (call $put (i64.const 0)
+               (call_indirect $t (type $j_j) (i64.const 6) (call $dyn (i64.const 2)))))"#;
+    let mut wasm = dyn_fixture(false, rest);
+    let header = wasm
+        .windows(5)
+        .position(|w| w == b"smli\x02")
+        .expect("target header");
+    assert_eq!(wasm[header + 12], 0);
+    wasm[header + 12] = u8::try_from(TargetHeader::FLAG_DYNCALL_MAY_FORK).unwrap();
+
+    let (rewritten, stats) = rewrite_module(&wasm).unwrap();
+    assert!(stats.instrumented);
+    assert_eq!(
+        header_flags(&rewritten),
+        Some(TargetHeader::FLAG_FORK_INSTRUMENTED | TargetHeader::FLAG_DYNCALL_MAY_FORK)
+    );
+    // The report still compares the module with and without the flag.
+    let report = dyncall_report(&wasm, &[]).unwrap();
+    assert_eq!(report.without_flag.instrumented_functions, 0);
+    assert_eq!(report.with_flag.instrumented_functions, 1);
+}
+
+/// RV64 code that calls back into a Wasm function that forks. The callback has a signature of
+/// its own, so without the flag the call into the dynamic code is not a fork site.
+const CALLBACK_FORKS: &str = r#"(elem (table $t) (i64.const 5) func $callback)
+           (func $callback (type $jj_j)
+             (call $log (local.get 1))
+             (i64.add (i64.add (local.get 0) (local.get 1)) (call $fork)))
+           (func $apply (param $f i64) (param $x i64) (result i64)
+             (local $kept i64)
+             (local.set $kept (i64.mul (local.get $x) (i64.const 3)))
+             (i64.add
+               (call_indirect $t (type $j_j) (local.get $x) (local.get $f))
+               (local.get $kept)))
+           (func $start
+             (call $put (i64.const 0) (call $apply (call $dyn (i64.const 3)) (i64.const 6)))
+             (call $put (i64.const 1) (call $apply (call $dyn (i64.const 3)) (i64.const 9))))"#;
+
+#[test]
+fn fork_in_a_callback_from_dynamic_code() {
+    let (plain, stats) = rewrite_module_with_options(
+        &dyn_fixture(false, CALLBACK_FORKS),
+        &[],
+        PostlinkOptions::default(),
+    )
+    .unwrap();
+    // Only `$callback` can complete a fork. It is in the table, so dynamic code can reach
+    // `fork`, and nothing above the gate could unwind: the fourth class.
+    assert_eq!(stats.fork_reachable_functions, 1);
+    assert_eq!(
+        stats.fork_class,
+        Some(ForkClass::FromDynamicCodeNotInstrumented)
+    );
+    assert_eq!(
+        header_flags(&plain),
+        Some(TargetHeader::FLAG_FORK_INSTRUMENTED | TargetHeader::FLAG_FORK_FROM_TABLE)
+    );
+
+    let (_, stats) =
+        rewrite_module_with_options(&dyn_fixture(false, CALLBACK_FORKS), &[], MAY_FORK).unwrap();
+    assert_eq!(stats.fork_reachable_functions, 3);
+    assert_eq!(
+        stats.fork_class,
+        Some(ForkClass::FromDynamicCodeInstrumented)
+    );
+    let rewritten = dyn_differential(CALLBACK_FORKS, 2, MAY_FORK);
+    assert_eq!(
+        header_flags(&rewritten),
+        Some(
+            TargetHeader::FLAG_FORK_INSTRUMENTED
+                | TargetHeader::FLAG_DYNCALL_MAY_FORK
+                | TargetHeader::FLAG_FORK_FROM_TABLE
+        )
+    );
+}
+
+/// A module that forks, with no fork-reaching function in the table: the second class.
+#[test]
+fn fork_not_reachable_from_dynamic_code() {
+    let wasm = fixture(
+        "",
+        r#"(type $j_j (func (param i64) (result i64)))
+           (table $t i64 4 4 funcref)
+           (elem (table $t) (i64.const 2) func $double)
+           (func $double (type $j_j) (i64.mul (local.get 0) (i64.const 2)))
+           (func $start
+             (call $put (i64.const 0)
+               (i64.add (call_indirect $t (type $j_j) (i64.const 4) (i64.const 2)) (call $fork))))"#,
+    );
+    let (rewritten, stats) = rewrite_module(&wasm).unwrap();
+    assert_eq!(stats.fork_class, Some(ForkClass::NotFromDynamicCode));
+    assert_eq!(
+        header_flags(&rewritten),
+        Some(TargetHeader::FLAG_FORK_INSTRUMENTED)
+    );
+    let _ = differential(&wasm, 1);
+}
+
+/// The report says what the flag would cost without the caller having to link twice.
+#[test]
+fn report_compares_the_module_with_and_without_the_flag() {
+    let wasm = dyn_fixture(false, CALLBACK_FORKS);
+    let report = dyncall_report(&wasm, &[]).unwrap();
+    assert_eq!(report.class, ForkClass::FromDynamicCodeNotInstrumented);
+    assert_eq!((report.gates, report.gated_calls), (1, 1));
+    assert_eq!(report.without_flag.instrumented_functions, 1);
+    assert_eq!(report.with_flag.instrumented_functions, 3);
+    assert!(report.linked_code_bytes < report.without_flag.code_bytes);
+    assert!(report.without_flag.code_bytes < report.with_flag.code_bytes);
+    assert!(report.without_flag.module_bytes < report.with_flag.module_bytes);
+
+    // An instrumented module can no longer be analysed, nor be given the flag afterwards.
+    let (instrumented, _) = rewrite_module(&wasm).unwrap();
+    assert!(matches!(
+        dyncall_report(&instrumented, &[]),
+        Err(PostlinkError::AlreadyInstrumented)
+    ));
+    assert!(matches!(
+        rewrite_module_with_options(&instrumented, &[], MAY_FORK),
+        Err(PostlinkError::AlreadyInstrumented)
+    ));
 }

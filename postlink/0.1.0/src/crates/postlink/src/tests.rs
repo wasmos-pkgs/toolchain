@@ -138,7 +138,9 @@ fn ignores_legacy_wali_fork_import() -> Result<(), PostlinkError> {
 
 // ---- appended imports and types ---------------------------------------------------------
 
-use super::{analyze_module, apply_rewrite, AddedFuncImport, AddedGlobalImport, IndexPlan};
+use super::{
+    analyze_module, apply_rewrite, AddedFuncImport, AddedGlobalImport, IndexPlan, RewriteMode,
+};
 use std::collections::BTreeSet;
 use wasmparser::{BinaryReader, FuncType, Name, NameSectionReader, ValType as ParserValType};
 
@@ -290,7 +292,7 @@ fn appended_imports_and_types_shift_every_index() -> Result<(), Box<dyn std::err
         &BTreeSet::new(),
         &BTreeSet::new(),
         plan,
-        false,
+        RewriteMode::default(),
     )
     .map_err(|e| e.to_string())?;
 
@@ -328,7 +330,7 @@ fn rewrite_without_additions_preserves_behaviour() -> Result<(), Box<dyn std::er
         &BTreeSet::new(),
         &BTreeSet::new(),
         IndexPlan::default(),
-        false,
+        RewriteMode::default(),
     )
     .map_err(|e| e.to_string())?;
     assert_eq!(run_index_fixture(&rewritten)?, run_index_fixture(&wasm)?);
@@ -397,7 +399,7 @@ fn real_module_survives_appended_imports() -> Result<(), Box<dyn std::error::Err
         &BTreeSet::new(),
         &BTreeSet::new(),
         plan,
-        false,
+        RewriteMode::default(),
     )
     .map_err(|e| e.to_string())?;
     let (before_funcs, _) = names(&wasm);

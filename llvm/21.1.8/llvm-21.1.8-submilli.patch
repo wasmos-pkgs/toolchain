@@ -371,7 +371,7 @@ index f883338c4..fa1629fc1 100644
  typedef int CMP_RESULT;
  #elif __SIZEOF_POINTER__ == 8 && __SIZEOF_LONG__ == 4
 diff --git a/lld/wasm/Config.h b/lld/wasm/Config.h
-index 9d903e0c7..38d271acf 100644
+index 9d903e0c7..cc1b3d2b7 100644
 --- a/lld/wasm/Config.h
 +++ b/lld/wasm/Config.h
 @@ -30,6 +30,7 @@ class SharedFile;
@@ -382,16 +382,17 @@ index 9d903e0c7..38d271acf 100644
  class InputFunction;
  class Symbol;
  class DefinedData;
-@@ -67,6 +68,8 @@ struct Config {
+@@ -67,6 +68,9 @@ struct Config {
    std::optional<std::pair<llvm::StringRef, llvm::StringRef>> memoryImport;
    std::optional<llvm::StringRef> memoryExport;
    bool sharedMemory;
 +  bool submilli = false;
++  bool dyncallMayFork = false;
 +  bool hasPassiveTLS() const { return sharedMemory || submilli; }
    bool importTable;
    bool importUndefined;
    std::optional<bool> is64;
-@@ -144,6 +147,7 @@ struct Ctx {
+@@ -144,6 +148,7 @@ struct Ctx {
    llvm::SmallVector<BitcodeFile *, 0> lazyBitcodeFiles;
    llvm::SmallVector<InputFunction *, 0> syntheticFunctions;
    llvm::SmallVector<InputGlobal *, 0> syntheticGlobals;
@@ -400,7 +401,7 @@ index 9d903e0c7..38d271acf 100644
  
    // linker-generated symbols
 diff --git a/lld/wasm/Driver.cpp b/lld/wasm/Driver.cpp
-index 1c5d21c06..0791a12cb 100644
+index 1c5d21c06..6cda70b43 100644
 --- a/lld/wasm/Driver.cpp
 +++ b/lld/wasm/Driver.cpp
 @@ -64,6 +64,7 @@ void Ctx::reset() {
@@ -422,15 +423,16 @@ index 1c5d21c06..0791a12cb 100644
    return errorOrWarn;
  }
  
-@@ -560,6 +565,7 @@ static void readConfigs(opt::InputArgList &args) {
+@@ -560,6 +565,8 @@ static void readConfigs(opt::InputArgList &args) {
    }
  
    ctx.arg.sharedMemory = args.hasArg(OPT_shared_memory);
 +  ctx.arg.submilli = args.hasArg(OPT_submilli);
++  ctx.arg.dyncallMayFork = args.hasArg(OPT_dyncall_may_fork);
    ctx.arg.soName = args.getLastArgValue(OPT_soname);
    ctx.arg.importTable = args.hasArg(OPT_import_table);
    ctx.arg.importUndefined = args.hasArg(OPT_import_undefined);
-@@ -593,7 +599,8 @@ static void readConfigs(opt::InputArgList &args) {
+@@ -593,7 +600,8 @@ static void readConfigs(opt::InputArgList &args) {
    ctx.arg.saveTemps = args.hasArg(OPT_save_temps);
    ctx.arg.searchPaths = args::getStrings(args, OPT_library_path);
    ctx.arg.shared = args.hasArg(OPT_shared);
@@ -440,7 +442,7 @@ index 1c5d21c06..0791a12cb 100644
    ctx.arg.stripAll = args.hasArg(OPT_strip_all);
    ctx.arg.stripDebug = args.hasArg(OPT_strip_debug);
    ctx.arg.stackFirst = args.hasArg(OPT_stack_first);
-@@ -638,8 +645,10 @@ static void readConfigs(opt::InputArgList &args) {
+@@ -638,8 +646,10 @@ static void readConfigs(opt::InputArgList &args) {
    ctx.arg.initialMemory = args::getInteger(args, OPT_initial_memory, 0);
    ctx.arg.maxMemory = args::getInteger(args, OPT_max_memory, 0);
    ctx.arg.noGrowableMemory = args.hasArg(OPT_no_growable_memory);
@@ -452,7 +454,7 @@ index 1c5d21c06..0791a12cb 100644
    ctx.arg.pageSize = args::getInteger(args, OPT_page_size, WasmDefaultPageSize);
    if (ctx.arg.pageSize != 1 && ctx.arg.pageSize != WasmDefaultPageSize)
      error("--page_size=N must be either 1 or 65536");
-@@ -653,9 +662,11 @@ static void readConfigs(opt::InputArgList &args) {
+@@ -653,9 +663,11 @@ static void readConfigs(opt::InputArgList &args) {
      error("--max-memory is incompatible with --no-growable-memory");
    }
  
@@ -467,7 +469,7 @@ index 1c5d21c06..0791a12cb 100644
  
    // Parse wasm32/64.
    if (auto *arg = args.getLastArg(OPT_m)) {
-@@ -714,6 +725,9 @@ static void readConfigs(opt::InputArgList &args) {
+@@ -714,6 +726,9 @@ static void readConfigs(opt::InputArgList &args) {
  // This function initialize such members. See Config.h for the details
  // of these values.
  static void setConfigs() {
@@ -477,7 +479,7 @@ index 1c5d21c06..0791a12cb 100644
    ctx.isPic = ctx.arg.pie || ctx.arg.shared;
  
    if (ctx.isPic) {
-@@ -721,16 +735,22 @@ static void setConfigs() {
+@@ -721,16 +736,22 @@ static void setConfigs() {
        error("-shared/-pie is incompatible with --export-table");
      ctx.arg.importTable = true;
    } else {
@@ -504,7 +506,7 @@ index 1c5d21c06..0791a12cb 100644
    }
  
    if (ctx.arg.relocatable) {
-@@ -752,6 +772,29 @@ static void setConfigs() {
+@@ -752,6 +773,29 @@ static void setConfigs() {
      }
    }
  
@@ -534,7 +536,7 @@ index 1c5d21c06..0791a12cb 100644
    // If neither export-memory nor import-memory is specified, default to
    // exporting memory under its default name.
    if (!ctx.arg.memoryExport.has_value() && !ctx.arg.memoryImport.has_value()) {
-@@ -962,13 +1005,23 @@ static void createSyntheticSymbols() {
+@@ -962,13 +1006,23 @@ static void createSyntheticSymbols() {
      ctx.sym.tableBase = createUndefinedGlobal("__table_base", globalType);
      ctx.sym.memoryBase->markLive();
      ctx.sym.tableBase->markLive();
@@ -559,7 +561,7 @@ index 1c5d21c06..0791a12cb 100644
      ctx.sym.tlsBase = createGlobalVariable("__tls_base", true);
      ctx.sym.tlsSize = createGlobalVariable("__tls_size", false);
      ctx.sym.tlsAlign = createGlobalVariable("__tls_align", false);
-@@ -994,8 +1047,38 @@ static void createOptionalSymbols() {
+@@ -994,8 +1048,38 @@ static void createOptionalSymbols() {
      ctx.sym.globalBase = symtab->addOptionalDataSymbol("__global_base");
      ctx.sym.heapBase = symtab->addOptionalDataSymbol("__heap_base");
      ctx.sym.heapEnd = symtab->addOptionalDataSymbol("__heap_end");
@@ -600,7 +602,7 @@ index 1c5d21c06..0791a12cb 100644
    }
  
    ctx.sym.firstPageEnd = symtab->addOptionalDataSymbol("__wasm_first_page_end");
-@@ -1011,7 +1094,7 @@ static void createOptionalSymbols() {
+@@ -1011,7 +1095,7 @@ static void createOptionalSymbols() {
    //
    // __tls_size and __tls_align are not needed in this case since they are only
    // needed for __wasm_init_tls (which we do not create in this case).
@@ -609,7 +611,7 @@ index 1c5d21c06..0791a12cb 100644
      ctx.sym.tlsBase = createOptionalGlobal("__tls_base", false);
  }
  
-@@ -1254,7 +1337,11 @@ static void splitSections() {
+@@ -1254,7 +1338,11 @@ static void splitSections() {
  
  static bool isKnownZFlag(StringRef s) {
    // For now, we only support a very limited set of -z flags
@@ -665,15 +667,18 @@ index 2b2cf19f1..a20ee7c3b 100644
        if (!t->live)
          message("removing unused section " + toString(t));
 diff --git a/lld/wasm/Options.td b/lld/wasm/Options.td
-index 2f699e2f6..41499e33c 100644
+index 2f699e2f6..422d66c5b 100644
 --- a/lld/wasm/Options.td
 +++ b/lld/wasm/Options.td
-@@ -224,7 +224,34 @@ def export_memory_with_name: JJ<"export-memory=">,
+@@ -224,7 +224,37 @@ def export_memory_with_name: JJ<"export-memory=">,
  def shared_memory: FF<"shared-memory">,
    HelpText<"Use shared linear memory">;
  
 +def submilli: FF<"submilli">,
 +  HelpText<"Link for wasm64-submilli-linux-musl ABI (imported memory64, passive TLS, submilli.target)">;
++
++def dyncall_may_fork: FF<"dyncall-may-fork">,
++  HelpText<"Set DYNCALL_MAY_FORK in submilli.target, which makes wasmos-postlink instrument every call through a function pointer so that fork works under RV64 dynamic code">;
 +
 +// GNU ld compatibility options accepted as no-ops for Linux userland build systems
 +defm as_needed: B<"as-needed",
@@ -730,7 +735,7 @@ index 52888ad25..a174eb9a4 100644
            error(toString(file) + ": relocation " +
                  relocTypeToString(reloc.Type) +
 diff --git a/lld/wasm/SyntheticSections.cpp b/lld/wasm/SyntheticSections.cpp
-index e1192706e..cf3d5a7ea 100644
+index e1192706e..4191661c8 100644
 --- a/lld/wasm/SyntheticSections.cpp
 +++ b/lld/wasm/SyntheticSections.cpp
 @@ -432,7 +432,7 @@ void GlobalSection::addInternalGOTEntry(Symbol *sym) {
@@ -766,7 +771,7 @@ index e1192706e..cf3d5a7ea 100644
        else if (auto *f = dyn_cast<FunctionSymbol>(sym))
          initExpr = intConst(f->isStub ? 0 : f->getTableIndex(), is64);
        else {
-@@ -635,7 +636,21 @@ void DataCountSection::writeBody() {
+@@ -635,7 +636,25 @@ void DataCountSection::writeBody() {
  }
  
  bool DataCountSection::isNeeded() const {
@@ -781,9 +786,13 @@ index e1192706e..cf3d5a7ea 100644
 +  //   6..8:   minor = 0
 +  //   8:      profile = 0
 +  //   9..12:  reserved = 0
-+  //   12..16: 32-bit flags (populated by wasmos-postlink)
-+  static constexpr uint8_t targetHeader[16] = {
-+      's', 'm', 'l', 'i', 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
++  //   12..16: 32-bit flags. wasmos-postlink fills them in. The linker sets only
++  //           DYNCALL_MAY_FORK (bit 2), which is how --dyncall-may-fork reaches
++  //           wasmos-postlink.
++  uint8_t targetHeader[16] = {'s', 'm', 'l', 'i', 2, 0, 0, 0,
++                              0,   0,   0,   0,   0, 0, 0, 0};
++  if (ctx.arg.dyncallMayFork)
++    targetHeader[12] |= 1 << 2;
 +  bodyOutputStream.write(reinterpret_cast<const char *>(targetHeader),
 +                         sizeof(targetHeader));
  }

@@ -1,15 +1,23 @@
-//! Whole-program call-graph-scoped `linux.SYS_fork` unwind/rewind rewriter.
+//! The link-time rewriter of the `wasm64-submilli-linux-musl` target. It does two things.
 //!
-//! Preserves WebAssembly 3.0 structured control flow (`block`, `loop`, `if`,
-//! `try_table` / `exnref`) while instrumenting *only* the functions that can
-//! transitively reach a process-cloning `linux` import (`SYS_fork`, `SYS_clone`,
-//! `SYS_clone3`). Modules that do not import a process-cloning syscall pass
-//! through with 0% codegen overhead.
+//! **Fork instrumentation.** Whole-program, call-graph-scoped unwind/rewind for
+//! `linux.SYS_fork`. It preserves WebAssembly 3.0 structured control flow (`block`, `loop`,
+//! `if`, `try_table` / `exnref`) and instruments *only* the functions that can transitively
+//! reach a process-cloning `linux` import (`SYS_fork`, `SYS_clone`, `SYS_clone3`).
+//!
+//! **Dynamic-call gates** (`docs/abi.md` section 12.1). A function pointer is either an index
+//! into the function table or, at `DYN_BASE` and above, the address of RV64 machine code.
+//! Every `call_indirect` on the function table becomes a call to a per-signature gate, which
+//! tells the two apart and sends the second kind to the kernel through
+//! `submilli.dyncall_<sig>`.
+//!
+//! A module with no indirect call that cannot fork passes through unchanged.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::fs;
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use wasm_encoder::reencode::{self, Reencode};
 use wasm_encoder::{
@@ -19,9 +27,9 @@ use wasm_encoder::{
 };
 use wasmos_abi::syscalls::{lookup_by_import_name, LINUX_MODULE};
 use wasmos_abi::{
-    kernel_block, TargetHeader, EXPORT_SIGNAL_POLL, SUBMILLI_KERNEL_BLOCK_IMPORT,
-    SUBMILLI_MODULE, TARGET_ABI_MAJOR, TARGET_ABI_MINOR, TARGET_PROFILE_WASM64_MUSL,
-    TARGET_SECTION_NAME,
+    kernel_block, TargetHeader, DYN_BASE, EXPORT_SIGNAL_POLL, SUBMILLI_DYNCALL_PREFIX,
+    SUBMILLI_KERNEL_BLOCK_IMPORT, SUBMILLI_MODULE, TARGET_ABI_MAJOR, TARGET_ABI_MINOR,
+    TARGET_PROFILE_WASM64_MUSL, TARGET_SECTION_NAME,
 };
 use wasmparser::{
     BinaryReader, BinaryReaderError, BlockType, Catch, CodeSectionReader, CompositeInnerType,
@@ -46,6 +54,11 @@ pub enum PostlinkError {
     KernelBlockImportType,
     /// An import has to be appended but the module has no import section to append to.
     MissingImportSection,
+    /// An indirect call goes through a function table with 32-bit indices
+    /// (`docs/abi.md` section 2.1 requires 64-bit ones).
+    FunctionTableIndexType,
+    /// `--dyncall-may-fork` was given for a module that an earlier run instrumented without it.
+    AlreadyInstrumented,
     InvalidIndex(&'static str),
     UnsupportedForkConstruct(String),
     Validation(BinaryReaderError),
@@ -69,6 +82,15 @@ impl fmt::Display for PostlinkError {
             Self::MissingImportSection => {
                 write!(f, "module has no import section to append an import to")
             }
+            Self::FunctionTableIndexType => write!(
+                f,
+                "indirect call through a function table with 32-bit indices; the \
+                 wasm64-submilli-linux-musl ABI requires 64-bit ones"
+            ),
+            Self::AlreadyInstrumented => write!(
+                f,
+                "module was already instrumented without --dyncall-may-fork; relink it"
+            ),
             Self::InvalidIndex(ctx) => write!(f, "out-of-bounds index in {ctx}"),
             Self::UnsupportedForkConstruct(msg) => {
                 write!(
@@ -93,6 +115,78 @@ pub struct PostlinkStats {
     pub defined_functions: usize,
     pub fork_reachable_functions: usize,
     pub instrumented: bool,
+    /// Gates added: one per distinct signature called through the function table.
+    pub gates: usize,
+    /// Indirect calls replaced by a call to a gate.
+    pub gated_calls: usize,
+    /// `None` when the module had been instrumented by an earlier run and was not analysed.
+    pub fork_class: Option<ForkClass>,
+}
+
+/// Options of [`rewrite_module_with_options`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PostlinkOptions {
+    /// Treat every gate as a `fork` call site and set `DYNCALL_MAY_FORK`
+    /// (`docs/abi.md` section 12.6), so that `fork` works under RV64 frames.
+    ///
+    /// A module also asks for this itself: `wasm-ld --dyncall-may-fork` sets
+    /// `DYNCALL_MAY_FORK` in the target header it writes, and a module that arrives with the
+    /// flag set is treated as if this option were given. That is how
+    /// `clang -Wl,--dyncall-may-fork` reaches this tool.
+    pub dyncall_may_fork: bool,
+}
+
+/// Whether RV64 dynamic code can reach `fork` in a module, decided at link time
+/// (`docs/arch.md` section 8.7). Dynamic code enters Wasm only by calling a function-table
+/// entry, so what matters is whether a function that can reach `fork` is in the table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForkClass {
+    /// No call path reaches `fork`.
+    CannotFork,
+    /// The module can fork, but no function that reaches `fork` is in the function table.
+    NotFromDynamicCode,
+    /// A function that reaches `fork` is in the table, and the module was linked with
+    /// `--dyncall-may-fork`.
+    FromDynamicCodeInstrumented,
+    /// A function that reaches `fork` is in the table, and the module was linked without
+    /// `--dyncall-may-fork`: `fork` under RV64 frames returns `ENOSYS`.
+    FromDynamicCodeNotInstrumented,
+}
+
+impl fmt::Display for ForkClass {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::CannotFork => "cannot fork",
+            Self::NotFromDynamicCode => "fork not reachable from dynamic code",
+            Self::FromDynamicCodeInstrumented => "fork reachable from dynamic code, instrumented",
+            Self::FromDynamicCodeNotInstrumented => {
+                "fork reachable from dynamic code, not instrumented"
+            }
+        })
+    }
+}
+
+/// What one way of linking a module costs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RewriteCost {
+    pub instrumented_functions: usize,
+    /// Size of the code section.
+    pub code_bytes: usize,
+    pub module_bytes: usize,
+}
+
+/// What `--dyncall-may-fork` would cost a module, from [`dyncall_report`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DyncallReport {
+    /// The class without the flag.
+    pub class: ForkClass,
+    pub defined_functions: usize,
+    pub gates: usize,
+    pub gated_calls: usize,
+    /// Size of the code section as the linker wrote it.
+    pub linked_code_bytes: usize,
+    pub without_flag: RewriteCost,
+    pub with_flag: RewriteCost,
 }
 
 /// A function import appended after the module's own function imports.
@@ -160,6 +254,8 @@ struct ImportedFunc {
     type_idx: u32,
     is_process_fork: bool,
     may_fork_cross_dso: bool,
+    /// A `submilli.dyncall_<sig>` import, which only a gate calls.
+    is_dyncall: bool,
 }
 
 #[derive(Default)]
@@ -181,6 +277,13 @@ struct ModuleInfo {
     address_taken_by_sig: BTreeMap<FuncType, BTreeSet<u32>>,
     direct_callees: Vec<BTreeSet<u32>>,
     indirect_sig_calls: Vec<BTreeSet<FuncType>>,
+    /// Whether table 0, the function table, has 64-bit indices. `None` when there is no table.
+    table0_is_64: Option<bool>,
+    /// Signatures called through the function table, each with the first type index that
+    /// names it. One gate is made per entry.
+    gate_sigs: BTreeMap<FuncType, u32>,
+    /// Number of indirect calls on the function table, outside gates.
+    gate_sites: usize,
 }
 
 impl ModuleInfo {
@@ -423,6 +526,8 @@ fn analyze_module(
                                 type_idx,
                                 is_process_fork,
                                 may_fork_cross_dso,
+                                is_dyncall: import.module == SUBMILLI_MODULE
+                                    && import.name.starts_with(SUBMILLI_DYNCALL_PREFIX),
                             });
                         }
                         TypeRef::Global(g) => {
@@ -442,8 +547,9 @@ fn analyze_module(
                                 .checked_add(1)
                                 .ok_or(PostlinkError::InvalidIndex("global import count"))?;
                         }
-                        TypeRef::Table(_) => {
+                        TypeRef::Table(table) => {
                             info.has_imported_table = true;
+                            info.table0_is_64.get_or_insert(table.table64);
                         }
                         _ => {}
                     }
@@ -455,8 +561,9 @@ fn analyze_module(
                 }
             }
             Payload::TableSection(reader) => {
-                if reader.count() > 0 {
+                if let Some(first) = reader.into_iter().next() {
                     info.has_defined_table = true;
+                    info.table0_is_64.get_or_insert(first?.ty.table64);
                 }
             }
             Payload::GlobalSection(reader) => {
@@ -516,25 +623,40 @@ fn analyze_module(
     }
 
     for (def_idx, body) in code_bodies.iter().enumerate() {
+        let func_idx = u32::try_from(def_idx)
+            .ok()
+            .and_then(|d| info.num_imported_funcs().checked_add(d))
+            .ok_or(PostlinkError::InvalidIndex("func index"))?;
+        // A gate from an earlier run keeps its own indirect call.
+        let is_gate = is_gate_function(&info, func_idx, body)?;
         let mut callees = BTreeSet::new();
         let mut indirect_sigs = BTreeSet::new();
         let mut ops = body.get_operators_reader()?;
         while !ops.eof() {
             let op = ops.read()?;
             if let Some(name) = forbidden_instruction(&op) {
-                let func_idx = u32::try_from(def_idx)
-                    .ok()
-                    .and_then(|d| info.num_imported_funcs().checked_add(d))
-                    .ok_or(PostlinkError::InvalidIndex("func index"))?;
                 return Err(PostlinkError::ForbiddenInstruction { func_idx, name });
             }
             match op {
                 Operator::Call { function_index } | Operator::ReturnCall { function_index } => {
                     callees.insert(function_index);
                 }
-                Operator::CallIndirect { type_index, .. }
-                | Operator::ReturnCallIndirect { type_index, .. } => {
+                Operator::CallIndirect {
+                    type_index,
+                    table_index,
+                }
+                | Operator::ReturnCallIndirect {
+                    type_index,
+                    table_index,
+                } => {
                     let sig = info.type_by_idx(type_index)?.clone();
+                    if table_index == 0 && !is_gate {
+                        if info.table0_is_64 != Some(true) {
+                            return Err(PostlinkError::FunctionTableIndexType);
+                        }
+                        info.gate_sigs.entry(sig.clone()).or_insert(type_index);
+                        info.gate_sites = info.gate_sites.saturating_add(1);
+                    }
                     indirect_sigs.insert(sig);
                 }
                 Operator::RefFunc { function_index } => {
@@ -548,6 +670,116 @@ fn analyze_module(
     }
 
     Ok(info)
+}
+
+/// Whether a defined function is a gate written by an earlier run of this tool, recognised by
+/// the exact shape [`ForkRewriter::build_gate`] emits.
+fn is_gate_function(
+    info: &ModuleInfo,
+    func_idx: u32,
+    body: &FunctionBody<'_>,
+) -> Result<bool, PostlinkError> {
+    let params = info.func_type(func_idx)?.params();
+    let Some(target) = params
+        .len()
+        .checked_sub(1)
+        .and_then(|n| u32::try_from(n).ok())
+    else {
+        return Ok(false);
+    };
+    if params.last() != Some(&ValType::I64) {
+        return Ok(false);
+    }
+
+    // Nearly every function fails on its first three instructions.
+    let mut ops = body.get_operators_reader()?;
+    let mut head = Vec::with_capacity(4);
+    while head.len() < 4 && !ops.eof() {
+        head.push(ops.read()?);
+    }
+    let is_head = matches!(
+        head.as_slice(),
+        [
+            Operator::LocalGet { local_index },
+            Operator::I64Const { value },
+            Operator::I64GeU,
+            Operator::If { blockty: BlockType::Empty },
+        ] if *local_index == target && u64::from_ne_bytes(value.to_ne_bytes()) == DYN_BASE
+    );
+    if !is_head {
+        return Ok(false);
+    }
+    let mut rest = Vec::new();
+    while !ops.eof() {
+        rest.push(ops.read()?);
+    }
+
+    // `local.get 0` to `local.get target`, at the start of `ops`.
+    let all_params = |ops: &[Operator<'_>]| -> Option<usize> {
+        let count = usize::try_from(target).ok()?.checked_add(1)?;
+        let gets = ops.get(..count)?;
+        let in_order = gets.iter().enumerate().all(|(i, op)| {
+            matches!(op, Operator::LocalGet { local_index }
+                if usize::try_from(*local_index).ok() == Some(i))
+        });
+        in_order.then_some(count)
+    };
+    // The dynamic branch: a tail call to the bridge, or a trap where there is none.
+    let after_branch = match rest.first() {
+        Some(Operator::Unreachable) => rest.get(1..),
+        _ => all_params(&rest).and_then(|n| match rest.get(n) {
+            Some(Operator::ReturnCall { function_index })
+                if usize::try_from(*function_index)
+                    .ok()
+                    .and_then(|i| info.imported_funcs.get(i))
+                    .is_some_and(|imp| imp.is_dyncall) =>
+            {
+                rest.get(n.checked_add(1)?..)
+            }
+            _ => None,
+        }),
+    };
+    let Some([Operator::End, tail @ ..]) = after_branch else {
+        return Ok(false);
+    };
+    Ok(all_params(tail).is_some_and(|n| {
+        matches!(
+            tail.get(n..),
+            Some([
+                Operator::ReturnCallIndirect { table_index: 0, .. },
+                Operator::End
+            ])
+        )
+    }))
+}
+
+/// The part of a signature's `dyncall_` import name after the prefix: the result letter, `_`,
+/// and one letter per parameter (`docs/abi.md` section 12.1). `None` when the signature has
+/// no bridge.
+fn bridge_suffix(sig: &FuncType) -> Option<String> {
+    fn letter(ty: ValType) -> Option<char> {
+        match ty {
+            ValType::I32 => Some('i'),
+            ValType::I64 => Some('j'),
+            ValType::F32 => Some('f'),
+            ValType::F64 => Some('d'),
+            ValType::V128 | ValType::Ref(_) => None,
+        }
+    }
+    let mut name = String::new();
+    match sig.results() {
+        [] => name.push('v'),
+        [one] => name.push(letter(*one)?),
+        _ => return None,
+    }
+    name.push('_');
+    if sig.params().is_empty() {
+        name.push('v');
+    }
+    for &param in sig.params() {
+        name.push(letter(param)?);
+    }
+    Some(name)
 }
 
 /// Instructions the ABI forbids in any function (`docs/abi.md` section 2.1): only the kernel
@@ -584,8 +816,12 @@ fn process_exports(
 
 /// Compute the set of all function indices (both imported fork syscalls and
 /// defined functions) that can transitively invoke a process-forking import.
+///
+/// With `dyncall_may_fork`, every gate counts as a call that can fork, because the RV64 code
+/// behind it may (`docs/abi.md` section 12.6).
 fn compute_fork_reachable(
     info: &ModuleInfo,
+    dyncall_may_fork: bool,
 ) -> Result<(BTreeSet<u32>, BTreeSet<FuncType>), PostlinkError> {
     let mut fork_funcs = BTreeSet::new();
     for (idx, imp) in info.imported_funcs.iter().enumerate() {
@@ -602,6 +838,9 @@ fn compute_fork_reachable(
         // unwinds cleanly whenever the PIE's `main` calls `fork()`.
         let main_sig = FuncType::new([ValType::I32, ValType::I64, ValType::I64], [ValType::I32]);
         extra_indirect_sigs.insert(main_sig);
+    }
+    if dyncall_may_fork {
+        extra_indirect_sigs.extend(info.gate_sigs.keys().cloned());
     }
 
     if fork_funcs.is_empty() && extra_indirect_sigs.is_empty() {
@@ -1671,18 +1910,74 @@ impl Reencode for PassThroughReencoder {
 
 /// Reencodes single instructions for a rewritten function body, translating function and
 /// global indices from the original index space.
-struct RemapReencoder(IndexMap);
+struct RemapReencoder<'g> {
+    index_map: IndexMap,
+    gates: &'g GateMap,
+}
 
-impl Reencode for RemapReencoder {
+impl Reencode for RemapReencoder<'_> {
     type Error = PostlinkError;
 
     fn function_index(&mut self, func: u32) -> Result<u32, reencode::Error<Self::Error>> {
-        self.0.func(func).map_err(reencode::Error::UserError)
+        self.index_map
+            .func(func)
+            .map_err(reencode::Error::UserError)
     }
 
     fn global_index(&mut self, global: u32) -> Result<u32, reencode::Error<Self::Error>> {
-        self.0.global(global).map_err(reencode::Error::UserError)
+        self.index_map
+            .global(global)
+            .map_err(reencode::Error::UserError)
     }
+
+    fn instruction<'a>(
+        &mut self,
+        arg: Operator<'a>,
+    ) -> Result<Instruction<'a>, reencode::Error<Self::Error>> {
+        match gate_call(self.gates, &arg) {
+            Some(call) => Ok(call),
+            None => reencode::utils::instruction(self, arg),
+        }
+    }
+}
+
+/// From a signature's type index to its gate, a function index in the rewritten module.
+/// Every type index that names a gated signature has an entry.
+type GateMap = BTreeMap<u32, u32>;
+
+/// The call that replaces `op`, when `op` is an indirect call on the function table: the
+/// operands are the same, the signature's parameters and then the target.
+fn gate_call<'a>(gates: &GateMap, op: &Operator<'_>) -> Option<Instruction<'a>> {
+    match *op {
+        Operator::CallIndirect {
+            type_index,
+            table_index: 0,
+        } => gates.get(&type_index).map(|&gate| Instruction::Call(gate)),
+        Operator::ReturnCallIndirect {
+            type_index,
+            table_index: 0,
+        } => gates
+            .get(&type_index)
+            .map(|&gate| Instruction::ReturnCall(gate)),
+        _ => None,
+    }
+}
+
+/// One dynamic-call gate (`docs/abi.md` section 12.1).
+#[derive(Clone, Debug)]
+struct Gate {
+    /// A type index of the signature, for the gate's own indirect call.
+    sig_type: u32,
+    /// Type of the gate and of its import: the parameters, the target, then the results.
+    gate_type: u32,
+    /// Number of parameters of the signature. The target is the local after them.
+    param_count: u32,
+    /// The `submilli.dyncall_<sig>` import, in the rewritten index space. `None` when the
+    /// signature has no bridge.
+    import: Option<u32>,
+    /// The gate, in the original index space: gates are numbered after the trampolines.
+    func: u32,
+    name: String,
 }
 
 fn reencode_error(e: reencode::Error<PostlinkError>) -> PostlinkError {
@@ -1731,6 +2026,7 @@ struct FuncEmitter<'m> {
     /// Index of the `submilli.__kernel_block` global, already in the rewritten index space.
     kb_global: u32,
     index_map: IndexMap,
+    gates: Rc<GateMap>,
     next_local: u32,
     added_locals: Vec<EncValType>,
     saved_locals: Vec<(u32, ValType)>,
@@ -1751,6 +2047,7 @@ impl<'m> FuncEmitter<'m> {
         func_results: Vec<ValType>,
         kb_global: u32,
         index_map: IndexMap,
+        gates: Rc<GateMap>,
     ) -> Result<Self, PostlinkError> {
         let next_local =
             u32::try_from(orig_locals.len()).map_err(|_| PostlinkError::InvalidIndex("locals"))?;
@@ -1766,6 +2063,7 @@ impl<'m> FuncEmitter<'m> {
             func_results,
             kb_global,
             index_map,
+            gates,
             next_local,
             added_locals: Vec::new(),
             saved_locals,
@@ -2199,10 +2497,11 @@ impl<'m> FuncEmitter<'m> {
                 out.push(Instruction::BrTable(mapped.into(), default_t));
             }
             other => {
-                let inst = reencode::utils::instruction(
-                    &mut RemapReencoder(self.index_map),
-                    other.clone(),
-                )
+                let inst = RemapReencoder {
+                    index_map: self.index_map,
+                    gates: &self.gates,
+                }
+                .instruction(other.clone())
                 .map_err(reencode_error)?;
                 out.push(inst);
             }
@@ -2927,6 +3226,10 @@ struct ForkRewriter<'m> {
     kb_global: u32,
     /// Whether fork instrumentation is being applied (and the target header flag set).
     instrument: bool,
+    /// Target-header flags to set besides `FORK_INSTRUMENTED`.
+    header_flags: u32,
+    gates: Vec<Gate>,
+    gate_map: Rc<GateMap>,
     plan: IndexPlan,
     index_map: IndexMap,
 }
@@ -2944,6 +3247,18 @@ impl<'m> Reencode for ForkRewriter<'m> {
         self.index_map
             .global(global)
             .map_err(reencode::Error::UserError)
+    }
+
+    // Functions that are not instrumented are re-encoded instruction by instruction through
+    // here; instrumented ones go through `FuncEmitter::emit_plain_op`. Both gate.
+    fn instruction<'a>(
+        &mut self,
+        arg: Operator<'a>,
+    ) -> Result<Instruction<'a>, reencode::Error<Self::Error>> {
+        match gate_call(&self.gate_map, &arg) {
+            Some(call) => Ok(call),
+            None => reencode::utils::instruction(self, arg),
+        }
     }
 
     fn parse_type_section(
@@ -3036,6 +3351,9 @@ impl<'m> Reencode for ForkRewriter<'m> {
                     let name = format!("__postlink_fork_trampoline.{import_name}");
                     out.append(self.function_index(orig_idx)?, &name);
                 }
+                for gate in self.gates.clone() {
+                    out.append(self.function_index(gate.func)?, &gate.name);
+                }
                 names.functions(&out);
                 Ok(())
             }
@@ -3068,6 +3386,9 @@ impl<'m> Reencode for ForkRewriter<'m> {
         reencode::utils::parse_function_section(self, functions, section)?;
         for (_, type_idx) in self.trampoline_list.clone() {
             functions.function(self.type_index(type_idx)?);
+        }
+        for gate in &self.gates {
+            functions.function(gate.gate_type);
         }
         Ok(())
     }
@@ -3105,6 +3426,9 @@ impl<'m> Reencode for ForkRewriter<'m> {
                 .map_err(reencode::Error::UserError)?;
             code.function(&tramp);
         }
+        for gate in &self.gates {
+            code.function(&Self::build_gate(gate));
+        }
         Ok(())
     }
 
@@ -3129,6 +3453,7 @@ impl<'m> Reencode for ForkRewriter<'m> {
             if self.instrument {
                 hdr.flags |= TargetHeader::FLAG_FORK_INSTRUMENTED;
             }
+            hdr.flags |= self.header_flags;
             let encoded = hdr.encode();
             module.section(&CustomSection {
                 name: TARGET_SECTION_NAME.into(),
@@ -3239,6 +3564,7 @@ impl<'m> ForkRewriter<'m> {
                 fty.results().to_vec(),
                 self.kb_global,
                 self.index_map,
+                Rc::clone(&self.gate_map),
             )?;
             emitter.added_locals.clear();
             let mut decls = Vec::new();
@@ -3264,6 +3590,7 @@ impl<'m> ForkRewriter<'m> {
             fty.results().to_vec(),
             self.kb_global,
             self.index_map,
+            Rc::clone(&self.gate_map),
         )?;
         // Prepend original declared locals before synthetic locals in Function::new!
         let synth_locals = std::mem::take(&mut emitter.added_locals);
@@ -3277,6 +3604,54 @@ impl<'m> ForkRewriter<'m> {
         emitter.added_locals.extend(synth_locals);
 
         emitter.build_function(&ast, end_poly)
+    }
+
+    /// The gate of one signature (`docs/abi.md` section 12.1):
+    ///
+    /// ```wat
+    /// (func $gate (param ...) (param $target i64) (result ...)
+    ///   local.get $target
+    ///   i64.const 0x1000000          ;; DYN_BASE
+    ///   i64.ge_u
+    ///   if                           ;; RV64 code
+    ///     local.get 0 ... local.get $target
+    ///     return_call $dyncall       ;; or `unreachable` when the signature has no bridge
+    ///   end
+    ///   local.get 0 ... local.get $target
+    ///   return_call_indirect (type $sig))
+    /// ```
+    ///
+    /// Both branches are tail calls, so the gate leaves no frame: a site that was a tail call
+    /// still runs in constant stack, and during a fork nothing of the gate has to be saved.
+    /// It reads only the target, which is the one argument an instrumented caller passes
+    /// again unchanged when it repeats the call during rewind.
+    fn build_gate(gate: &Gate) -> Function {
+        let target = gate.param_count;
+        let mut func = Function::new(Vec::<(u32, EncValType)>::new());
+        func.instruction(&Instruction::LocalGet(target))
+            .instruction(&Instruction::I64Const(i64::from_ne_bytes(
+                DYN_BASE.to_ne_bytes(),
+            )))
+            .instruction(&Instruction::I64GeU)
+            .instruction(&Instruction::If(EncBlockType::Empty));
+        if let Some(import) = gate.import {
+            for local in 0..=target {
+                func.instruction(&Instruction::LocalGet(local));
+            }
+            func.instruction(&Instruction::ReturnCall(import));
+        } else {
+            func.instruction(&Instruction::Unreachable);
+        }
+        func.instruction(&Instruction::End);
+        for local in 0..=target {
+            func.instruction(&Instruction::LocalGet(local));
+        }
+        func.instruction(&Instruction::ReturnCallIndirect {
+            type_index: gate.sig_type,
+            table_index: 0,
+        })
+        .instruction(&Instruction::End);
+        func
     }
 
     fn build_fork_trampoline(
@@ -3332,15 +3707,36 @@ impl<'m> ForkRewriter<'m> {
     }
 }
 
-/// Analyze and instrument a linked `wasm64-submilli-linux-musl` module for `fork()`.
+/// Rewrite a linked `wasm64-submilli-linux-musl` module: gates and fork instrumentation.
 pub fn rewrite_module(wasm: &[u8]) -> Result<(Vec<u8>, PostlinkStats), PostlinkError> {
     rewrite_module_with_paths(wasm, &[])
 }
 
-/// Analyze and instrument a linked static, PIE, or shared (`dylink.0`) module for `fork()`.
+/// Rewrite a linked static, PIE, or shared (`dylink.0`) module. `lib_dirs` are searched for
+/// the libraries it names, to learn which of their exports can fork.
 pub fn rewrite_module_with_paths(
     wasm: &[u8],
     lib_dirs: &[PathBuf],
+) -> Result<(Vec<u8>, PostlinkStats), PostlinkError> {
+    rewrite_module_with_options(wasm, lib_dirs, PostlinkOptions::default())
+}
+
+/// [`rewrite_module_with_paths`] with options.
+pub fn rewrite_module_with_options(
+    wasm: &[u8],
+    lib_dirs: &[PathBuf],
+    options: PostlinkOptions,
+) -> Result<(Vec<u8>, PostlinkStats), PostlinkError> {
+    rewrite(wasm, lib_dirs, options, true)
+}
+
+/// `honour_header`: whether `DYNCALL_MAY_FORK` in the incoming header turns the option on.
+/// The report turns that off to see the module without the flag.
+fn rewrite(
+    wasm: &[u8],
+    lib_dirs: &[PathBuf],
+    mut options: PostlinkOptions,
+    honour_header: bool,
 ) -> Result<(Vec<u8>, PostlinkStats), PostlinkError> {
     let (has_dylink, needed) = peek_dylink_info(wasm);
     let (external_fork_syms, known_so_exports) =
@@ -3351,46 +3747,92 @@ pub fn rewrite_module_with_paths(
         };
     let info = analyze_module(wasm, has_dylink, &external_fork_syms, &known_so_exports)?;
     let defined_functions = info.defined_func_types.len();
+    let unchanged = |fork_class| PostlinkStats {
+        defined_functions,
+        fork_reachable_functions: 0,
+        instrumented: false,
+        gates: 0,
+        gated_calls: 0,
+        fork_class,
+    };
 
     // If already instrumented by an earlier postlink invocation, validate and return as-is.
-    if info
+    if let Some(flags) = info
         .target_header
-        .is_some_and(|h| (h.flags & TargetHeader::FLAG_FORK_INSTRUMENTED) != 0)
+        .map(|h| h.flags)
+        .filter(|flags| (flags & TargetHeader::FLAG_FORK_INSTRUMENTED) != 0)
     {
+        if options.dyncall_may_fork && (flags & TargetHeader::FLAG_DYNCALL_MAY_FORK) == 0 {
+            return Err(PostlinkError::AlreadyInstrumented);
+        }
         validate_wasm(wasm)?;
-        return Ok((
-            wasm.to_vec(),
-            PostlinkStats {
-                defined_functions,
-                fork_reachable_functions: 0,
-                instrumented: false,
-            },
-        ));
+        return Ok((wasm.to_vec(), unchanged(None)));
+    }
+    if honour_header
+        && info
+            .target_header
+            .is_some_and(|h| (h.flags & TargetHeader::FLAG_DYNCALL_MAY_FORK) != 0)
+    {
+        options.dyncall_may_fork = true;
     }
 
-    let (fork_funcs, fork_indirect_sigs) = compute_fork_reachable(&info)?;
+    // The class is about the calls that really reach `fork`, whatever the options say.
+    let (reaching, reaching_sigs) = compute_fork_reachable(&info, false)?;
     let imp_count = info.num_imported_funcs();
+    let fork_from_table = info
+        .address_taken_by_sig
+        .values()
+        .any(|funcs| funcs.iter().any(|f| reaching.contains(f)));
+    let fork_class = if fork_from_table {
+        if options.dyncall_may_fork {
+            ForkClass::FromDynamicCodeInstrumented
+        } else {
+            ForkClass::FromDynamicCodeNotInstrumented
+        }
+    } else if reaching.iter().any(|&f| f >= imp_count) {
+        ForkClass::NotFromDynamicCode
+    } else {
+        ForkClass::CannotFork
+    };
+
+    let (fork_funcs, fork_indirect_sigs) = if options.dyncall_may_fork {
+        compute_fork_reachable(&info, true)?
+    } else {
+        (reaching, reaching_sigs)
+    };
     let fork_defined_count = fork_funcs.iter().filter(|&&f| f >= imp_count).count();
 
-    if fork_defined_count == 0 {
+    let mut header_flags = 0;
+    if options.dyncall_may_fork {
+        header_flags |= TargetHeader::FLAG_DYNCALL_MAY_FORK;
+    }
+    if fork_from_table {
+        header_flags |= TargetHeader::FLAG_FORK_FROM_TABLE;
+    }
+    let mode = RewriteMode {
+        instrument: fork_defined_count > 0,
+        gate: !info.gate_sigs.is_empty(),
+        header_flags,
+    };
+    let sets_flags = header_flags != 0 && info.target_header.is_some();
+    if !mode.instrument && !mode.gate && !sets_flags {
         validate_wasm(wasm)?;
-        return Ok((
-            wasm.to_vec(),
-            PostlinkStats {
-                defined_functions,
-                fork_reachable_functions: 0,
-                instrumented: false,
-            },
-        ));
+        return Ok((wasm.to_vec(), unchanged(Some(fork_class))));
     }
 
+    let none = (BTreeSet::new(), BTreeSet::new());
+    let (fork_funcs, fork_indirect_sigs) = if mode.instrument {
+        (fork_funcs, fork_indirect_sigs)
+    } else {
+        none
+    };
     let out_bytes = apply_rewrite(
         wasm,
         &info,
         &fork_funcs,
         &fork_indirect_sigs,
         IndexPlan::default(),
-        true,
+        mode,
     )?;
 
     Ok((
@@ -3398,24 +3840,149 @@ pub fn rewrite_module_with_paths(
         PostlinkStats {
             defined_functions,
             fork_reachable_functions: fork_defined_count,
-            instrumented: true,
+            instrumented: mode.instrument,
+            gates: info.gate_sigs.len(),
+            gated_calls: info.gate_sites,
+            fork_class: Some(fork_class),
         },
     ))
 }
 
-/// Re-encode `wasm` with `plan`'s additions and, when `instrument` is set, with fork
-/// instrumentation of `fork_funcs`.
+/// Size of a module's code section, 0 when it has none.
+fn code_section_bytes(wasm: &[u8]) -> Result<usize, PostlinkError> {
+    for payload in Parser::new(0).parse_all(wasm) {
+        if let Payload::CodeSectionStart { size, .. } = payload? {
+            return usize::try_from(size).map_err(|_| PostlinkError::InvalidIndex("code size"));
+        }
+    }
+    Ok(0)
+}
+
+/// What `--dyncall-may-fork` would cost `wasm`: the module is rewritten both ways and the
+/// results are measured. `wasm` must be as the linker wrote it.
+pub fn dyncall_report(wasm: &[u8], lib_dirs: &[PathBuf]) -> Result<DyncallReport, PostlinkError> {
+    let cost = |dyncall_may_fork| -> Result<(RewriteCost, PostlinkStats), PostlinkError> {
+        let options = PostlinkOptions { dyncall_may_fork };
+        let (out, stats) = rewrite(wasm, lib_dirs, options, false)?;
+        let cost = RewriteCost {
+            instrumented_functions: stats.fork_reachable_functions,
+            code_bytes: code_section_bytes(&out)?,
+            module_bytes: out.len(),
+        };
+        Ok((cost, stats))
+    };
+    let (without_flag, stats) = cost(false)?;
+    let (with_flag, _) = cost(true)?;
+    Ok(DyncallReport {
+        // An instrumented module is not analysed, and then there is nothing to report.
+        class: stats.fork_class.ok_or(PostlinkError::AlreadyInstrumented)?,
+        defined_functions: stats.defined_functions,
+        gates: stats.gates,
+        gated_calls: stats.gated_calls,
+        linked_code_bytes: code_section_bytes(wasm)?,
+        without_flag,
+        with_flag,
+    })
+}
+
+/// What [`apply_rewrite`] does besides re-encoding the module.
+#[derive(Clone, Copy, Debug, Default)]
+struct RewriteMode {
+    /// Apply fork instrumentation and set `FORK_INSTRUMENTED`.
+    instrument: bool,
+    /// Replace indirect calls on the function table with calls to gates.
+    gate: bool,
+    /// Further target-header flags to set.
+    header_flags: u32,
+}
+
+/// Decide the gates of a module: their types, their imports and their function indices.
+/// Types and imports that are missing are added to `plan`.
+fn plan_gates(
+    info: &ModuleInfo,
+    plan: &mut IndexPlan,
+    first_gate_func: u32,
+) -> Result<Vec<Gate>, PostlinkError> {
+    let mut gates = Vec::with_capacity(info.gate_sigs.len());
+    let mut func = first_gate_func;
+    for (sig, &sig_type) in &info.gate_sigs {
+        let mut params = sig.params().to_vec();
+        params.push(ValType::I64);
+        let gate_sig = FuncType::new(params, sig.results().iter().copied());
+
+        let existing = info
+            .types
+            .iter()
+            .position(|ty| ty.as_ref() == Some(&gate_sig))
+            .or_else(|| {
+                let added = plan.types.iter().position(|ty| *ty == gate_sig)?;
+                info.types.len().checked_add(added)
+            });
+        let gate_type = match existing {
+            Some(idx) => idx,
+            None => {
+                plan.types.push(gate_sig);
+                info.types
+                    .len()
+                    .checked_add(plan.types.len())
+                    .and_then(|n| n.checked_sub(1))
+                    .ok_or(PostlinkError::InvalidIndex("gate type"))?
+            }
+        };
+        let gate_type =
+            u32::try_from(gate_type).map_err(|_| PostlinkError::InvalidIndex("gate type"))?;
+
+        let suffix = bridge_suffix(sig);
+        let import = match &suffix {
+            Some(suffix) => {
+                let added = u32::try_from(plan.func_imports.len())
+                    .map_err(|_| PostlinkError::InvalidIndex("gate import"))?;
+                plan.func_imports.push(AddedFuncImport {
+                    module: SUBMILLI_MODULE.to_string(),
+                    name: format!("{SUBMILLI_DYNCALL_PREFIX}{suffix}"),
+                    type_idx: gate_type,
+                });
+                Some(
+                    info.num_imported_funcs()
+                        .checked_add(added)
+                        .ok_or(PostlinkError::InvalidIndex("gate import"))?,
+                )
+            }
+            None => None,
+        };
+        gates.push(Gate {
+            sig_type,
+            gate_type,
+            param_count: u32::try_from(sig.params().len())
+                .map_err(|_| PostlinkError::InvalidIndex("gate params"))?,
+            import,
+            func,
+            name: match suffix {
+                Some(suffix) => format!("__postlink_gate.{suffix}"),
+                None => format!("__postlink_gate.type{sig_type}"),
+            },
+        });
+        func = func
+            .checked_add(1)
+            .ok_or(PostlinkError::InvalidIndex("gate func"))?;
+    }
+    Ok(gates)
+}
+
+/// Re-encode `wasm` with `plan`'s additions and with what `mode` asks for: fork
+/// instrumentation of `fork_funcs`, gates, target-header flags.
 ///
-/// With `instrument` unset the fork sets must be empty; the module is then only re-encoded
-/// with the appended imports and types, every index translated.
+/// With `mode.instrument` unset the fork sets must be empty. With nothing set, the module is
+/// only re-encoded with the appended imports and types, every index translated.
 fn apply_rewrite(
     wasm: &[u8],
     info: &ModuleInfo,
     fork_funcs: &BTreeSet<u32>,
     fork_indirect_sigs: &BTreeSet<FuncType>,
     mut plan: IndexPlan,
-    instrument: bool,
+    mode: RewriteMode,
 ) -> Result<Vec<u8>, PostlinkError> {
+    let instrument = mode.instrument;
     let imp_count = info.num_imported_funcs();
     let defined_functions = info.defined_func_types.len();
 
@@ -3440,6 +4007,32 @@ fn apply_rewrite(
                 .ok_or(PostlinkError::InvalidIndex("kernel block global"))?
         };
     }
+    // Trampolines and gates are numbered in the original index space, after the last original
+    // function: first the trampolines, then the gates.
+    let first_added_func = imp_count
+        .checked_add(
+            u32::try_from(defined_functions)
+                .map_err(|_| PostlinkError::InvalidIndex("def count"))?,
+        )
+        .ok_or(PostlinkError::InvalidIndex("next_func_idx"))?;
+    let trampoline_count = if instrument {
+        info.imported_funcs
+            .iter()
+            .filter(|imp| imp.is_process_fork)
+            .count()
+    } else {
+        0
+    };
+    let gates = if mode.gate {
+        let first_gate_func = u32::try_from(trampoline_count)
+            .ok()
+            .and_then(|n| first_added_func.checked_add(n))
+            .ok_or(PostlinkError::InvalidIndex("first gate"))?;
+        plan_gates(info, &mut plan, first_gate_func)?
+    } else {
+        Vec::new()
+    };
+
     if !info.has_import_section
         && (!plan.func_imports.is_empty() || !plan.global_imports.is_empty())
     {
@@ -3455,15 +4048,23 @@ fn apply_rewrite(
             .map_err(|_| PostlinkError::InvalidIndex("added global imports"))?,
     };
 
-    // Trampolines are numbered in the original index space, after the last original function.
+    // Every type index that names a gated signature leads to that signature's gate.
+    let mut gate_map = GateMap::new();
+    for gate in &gates {
+        let gate_func = index_map.func(gate.func)?;
+        let sig = info.type_by_idx(gate.sig_type)?;
+        for (type_idx, ty) in info.types.iter().enumerate() {
+            if ty.as_ref() == Some(sig) {
+                let type_idx = u32::try_from(type_idx)
+                    .map_err(|_| PostlinkError::InvalidIndex("gated type"))?;
+                gate_map.insert(type_idx, gate_func);
+            }
+        }
+    }
+
     let mut trampolines = BTreeMap::new();
     let mut trampoline_list = Vec::new();
-    let mut next_func_idx = imp_count
-        .checked_add(
-            u32::try_from(defined_functions)
-                .map_err(|_| PostlinkError::InvalidIndex("def count"))?,
-        )
-        .ok_or(PostlinkError::InvalidIndex("next_func_idx"))?;
+    let mut next_func_idx = first_added_func;
 
     if instrument {
         for (idx, imp) in info.imported_funcs.iter().enumerate() {
@@ -3486,6 +4087,9 @@ fn apply_rewrite(
         trampoline_list,
         kb_global,
         instrument,
+        header_flags: mode.header_flags,
+        gates,
+        gate_map: Rc::new(gate_map),
         plan,
         index_map,
     };

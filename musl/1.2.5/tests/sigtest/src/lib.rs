@@ -548,6 +548,14 @@ pub fn run(wasm: &[u8], stdin: &[u8]) -> Result<Outcome> {
         let ExternType::Func(ty) = import.ty() else {
             continue;
         };
+        // The gates postlink puts on indirect calls (docs/abi.md section 12.1) import a
+        // bridge to RV64 code for each signature. Nothing here has such code to call.
+        if import.module() == "submilli" && import.name().starts_with("dyncall_") {
+            linker.func_new("submilli", import.name(), ty, |_caller, _params, _results| {
+                Err(Error::msg("call through a function pointer at or above DYN_BASE"))
+            })?;
+            continue;
+        }
         if import.module() != "linux" {
             continue;
         }
