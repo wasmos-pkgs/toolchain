@@ -201,7 +201,7 @@ def main() -> None:
             oci_tag = f"{tag}-{suffix}"
             oci.push_oci_archive(
                 repo_name,
-                [oci_tag, f"latest-{suffix}"],
+                [oci_tag],
                 f,
                 arch=arch,
                 os_name=os_name,
