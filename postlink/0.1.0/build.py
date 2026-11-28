@@ -170,7 +170,8 @@ def main() -> None:
         "name": cfg["name"],
         "tag": tag,
         "upstream_version": cfg["upstream_version"],
-        "submilli_version": cfg["submilli_version"],
+        "abi": common.abi_major(cfg),
+        "rev": common.tool_rev(cfg),
         "host": target_host,
     }
     (stage / "postlink.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")

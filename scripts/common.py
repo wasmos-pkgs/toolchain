@@ -59,11 +59,31 @@ def exe_suffix() -> str:
     return ".exe" if is_windows() else ""
 
 
+def abi_major(tool_cfg: dict[str, object]) -> int:
+    val = int(tool_cfg["abi"])
+    if val < 1:
+        raise SystemExit(f"Invalid abi={val} in tool.toml (must be >= 1)")
+    return val
+
+
+def tool_rev(tool_cfg: dict[str, object]) -> int:
+    val = int(tool_cfg.get("rev", 0))
+    if val < 0:
+        raise SystemExit(f"Invalid rev={val} in tool.toml (must be >= 0)")
+    return val
+
+
 def release_tag(tool_cfg: dict[str, object]) -> str:
     name = str(tool_cfg["name"])
     up = str(tool_cfg["upstream_version"])
-    sub = str(tool_cfg["submilli_version"])
-    return f"{name}-{up}_submilli-{sub}"
+    abi = abi_major(tool_cfg)
+    rev = tool_rev(tool_cfg)
+    return f"{name}-{up}-abi{abi}-r{rev}"
+
+
+def dev_release_tag(tool_cfg: dict[str, object]) -> str:
+    name = str(tool_cfg["name"])
+    return release_tag(tool_cfg).replace(f"{name}-", f"{name}-dev-", 1)
 
 
 def load_tool_toml(tool_dir: pathlib.Path) -> dict[str, object]:

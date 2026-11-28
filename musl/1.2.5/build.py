@@ -204,31 +204,26 @@ def patch_once(path: pathlib.Path, marker: str, old: str, new: str) -> None:
     path.write_text(text.replace(old, new, 1), encoding="utf-8")
 
 
-def fetch_abi_sources(repo: str, rev: str, dst: pathlib.Path) -> pathlib.Path:
+def fetch_abi_sources(repo: str, ref: str, dst: pathlib.Path, *, is_tag: bool = False) -> pathlib.Path:
     gen = dst / "crates/abi/syscalls/generate.py"
-    if gen.is_file():
-        cur = subprocess.run(
-            ["git", "rev-parse", "HEAD"],
-            cwd=dst,
-            text=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-        )
-        if cur.returncode == 0 and cur.stdout.strip() == rev:
-            print(f"Reusing existing ABI checkout at {dst} ({rev[:12]})", flush=True)
-            return dst
-        shutil.rmtree(dst)
-    elif dst.exists():
+    marker = dst / ".abi-ref"
+    expected_marker = f"{'tag' if is_tag else 'rev'}:{ref}"
+    if gen.is_file() and marker.is_file() and marker.read_text(encoding="utf-8").strip() == expected_marker:
+        print(f"Reusing existing ABI checkout at {dst} ({expected_marker})", flush=True)
+        return dst
+    if dst.exists():
         shutil.rmtree(dst)
     dst.mkdir(parents=True, exist_ok=True)
     common.run(["git", "init"], cwd=dst)
     common.run(["git", "remote", "add", "origin", repo], cwd=dst)
     common.run(["git", "sparse-checkout", "init", "--cone"], cwd=dst)
     common.run(["git", "sparse-checkout", "set", "crates/abi"], cwd=dst)
-    common.run(["git", "fetch", "--depth", "1", "origin", rev], cwd=dst)
+    fetch_ref = f"refs/tags/{ref}" if is_tag else ref
+    common.run(["git", "fetch", "--depth", "1", "origin", fetch_ref], cwd=dst)
     common.run(["git", "checkout", "--detach", "FETCH_HEAD"], cwd=dst)
     if not gen.is_file():
         raise RuntimeError(f"Expected ABI generator not found at {gen}")
+    marker.write_text(expected_marker + "\n", encoding="utf-8")
     return dst
 
 
@@ -467,12 +462,17 @@ def main() -> None:
     common.git_clone_tag(str(cfg["linux_repo"]), str(cfg["linux_tag"]), linux_src)
     install_uapi_headers(linux_src, sysroot / "include")
 
-    # 2. Fetch canonical ABI source and build musl 1.2.5 headers + compiler-rt + full static & shared libc
-    abi_root = (
-        args.abi_dir.resolve()
-        if args.abi_dir is not None
-        else fetch_abi_sources(str(cfg["abi_repo"]), str(cfg["abi_rev"]), sources / "wasmos-abi")
-    )
+    # 2. Fetch canonical ABI source (prefer `abi_tag`, fall back to `abi_rev`) and build musl 1.2.5
+    abi_tag = str(cfg.get("abi_tag", "")).strip()
+    abi_rev = str(cfg.get("abi_rev", "")).strip()
+    if args.abi_dir is not None:
+        abi_root = args.abi_dir.resolve()
+    elif abi_tag:
+        abi_root = fetch_abi_sources(str(cfg["abi_repo"]), abi_tag, sources / "wasmos-abi", is_tag=True)
+    elif abi_rev:
+        abi_root = fetch_abi_sources(str(cfg["abi_repo"]), abi_rev, sources / "wasmos-abi", is_tag=False)
+    else:
+        raise SystemExit("musl/1.2.5/tool.toml must set `abi_tag` or `abi_rev`")
     musl_src = sources / "musl"
     common.git_clone_tag(str(cfg["musl_repo"]), str(cfg["musl_tag"]), musl_src)
     apply_musl_port(musl_src, abi_root)
@@ -526,9 +526,11 @@ def main() -> None:
         "name": cfg["name"],
         "tag": tag,
         "upstream_version": cfg["upstream_version"],
-        "submilli_version": cfg["submilli_version"],
+        "abi": common.abi_major(cfg),
+        "rev": common.tool_rev(cfg),
         "linux_tag": cfg["linux_tag"],
-        "abi_rev": cfg["abi_rev"],
+        "abi_tag": abi_tag,
+        "abi_rev": abi_rev,
         "triple": TRIPLE,
     }
     (stage / "musl.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")

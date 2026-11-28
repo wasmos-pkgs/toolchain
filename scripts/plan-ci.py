@@ -84,7 +84,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--base", default="")
     parser.add_argument("--head", default="HEAD")
-    parser.add_argument("--tag", default="", help="Git release tag (e.g. 'release-submilli-0.2' or 'llvm-21.1.8_submilli-0.2')")
+    parser.add_argument("--tag", default="", help="Git release tag (e.g. 'release-abi2-r0' or 'llvm-21.1.8-abi2-r0')")
     parser.add_argument("--tools", default="", help="Comma-separated tool IDs (e.g. 'rustc/1.94.1'), 'all', or ''")
     parser.add_argument("--hosts", default="all", help="Comma-separated hosts (incl. 'linux-wasm64') or 'all'")
     parser.add_argument("--expand-deps", action="store_true", default=True)
@@ -230,6 +230,9 @@ def main() -> None:
             "tool": tid,
             "name": str(all_tools[tid]["name"]),
             "tag": str(all_tools[tid]["_tag"]),
+            "abi": common.abi_major(all_tools[tid]),
+            "rev": common.tool_rev(all_tools[tid]),
+            "abi_tag": str(all_tools[tid].get("abi_tag", "")),
             "description": str(all_tools[tid].get("description", "")),
         }
         for tid in release_tids

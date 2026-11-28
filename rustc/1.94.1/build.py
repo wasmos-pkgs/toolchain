@@ -258,7 +258,7 @@ def build_linux_wasm64(
         if llvm_dev.exists():
             shutil.rmtree(llvm_dev)
         llvm_dev.mkdir(parents=True, exist_ok=True)
-        dev_tag = f"llvm-dev-{llvm_cfg['upstream_version']}_submilli-{llvm_cfg['submilli_version']}"
+        dev_tag = common.dev_release_tag(llvm_cfg)
         common.fetch_tool_artifact(
             llvm_tag,
             f"{dev_tag}-linux-wasm64.tar.zst",
@@ -444,7 +444,8 @@ stacker = {{ path = "{toml_path(st_dir)}" }}
         "name": cfg["name"],
         "tag": tag,
         "upstream_version": cfg["upstream_version"],
-        "submilli_version": cfg["submilli_version"],
+        "abi": common.abi_major(cfg),
+        "rev": common.tool_rev(cfg),
         "host": "linux-wasm64",
         "host_triple": TRIPLE,
         "target_triple": TRIPLE,
@@ -633,7 +634,7 @@ def main() -> None:
                 tc_prefix,
                 local_dir=args.deps_dir,
             )
-            dev_tag = f"llvm-dev-{dep_cfg['upstream_version']}_submilli-{dep_cfg['submilli_version']}"
+            dev_tag = common.dev_release_tag(dep_cfg)
             common.fetch_tool_artifact(
                 dep_tag,
                 f"{dev_tag}-{hid}.tar.zst",
@@ -805,6 +806,18 @@ crt-static = true
     # so the smoke test exercises our exact bundled libc signal layouts too.
     bundled_libc = pkg_stage / "share/wasmos/libc"
     shutil.copytree(rust_src / "library/wasmos-libc", bundled_libc, symlinks=True)
+
+    # Bundle patched std library source under lib/rustlib/src/rust/library so `-Z build-std`
+    # (e.g. PIC cdylib wheels in wasmos-pkgs/wheels) uses the exact matching rustc + target patches.
+    rust_src_dst = pkg_stage / "lib/rustlib/src/rust/library"
+    shutil.copytree(
+        rust_src / "library",
+        rust_src_dst,
+        symlinks=True,
+        ignore=shutil.ignore_patterns(".git", "target", "tests", "benches", "*.pyc", "__pycache__"),
+    )
+    if (rust_src / "Cargo.lock").is_file():
+        shutil.copy2(rust_src / "Cargo.lock", pkg_stage / "lib/rustlib/src/rust/Cargo.lock")
 
     # Smoke-test `cargo build --release --target wasm64-submilli-linux-musl` with bundled cargo + rustc,
     # exercising std::thread, AtomicU64, native thread_local!, red-zone-free leaf functions, and
@@ -1001,7 +1014,8 @@ fn main() {
         "name": cfg["name"],
         "tag": tag,
         "upstream_version": cfg["upstream_version"],
-        "submilli_version": cfg["submilli_version"],
+        "abi": common.abi_major(cfg),
+        "rev": common.tool_rev(cfg),
         "host": hid,
         "host_triple": host_triple,
         "target_triple": TRIPLE,

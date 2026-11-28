@@ -11,11 +11,11 @@ PREFIX="${WASMOS_TOOLCHAIN_DIR:-$HOME/.wasmos/toolchain}"
 RUSTUP_NAME="${WASMOS_RUSTUP_NAME:-wasmos}"
 LINK_RUSTUP=1
 
-POSTLINK_TAG="${WASMOS_POSTLINK_TAG:-postlink-0.1.0_submilli-0.1}"
-LLVM_TAG="${WASMOS_LLVM_TAG:-llvm-21.1.8_submilli-0.1}"
-MUSL_TAG="${WASMOS_MUSL_TAG:-musl-1.2.5_submilli-0.1}"
-LIBCXX_TAG="${WASMOS_LIBCXX_TAG:-libcxx-21.1.8_submilli-0.1}"
-RUSTC_TAG="${WASMOS_RUSTC_TAG:-rustc-1.94.1_submilli-0.1}"
+POSTLINK_TAG="${WASMOS_POSTLINK_TAG:-postlink-0.1.0-abi2-r0}"
+LLVM_TAG="${WASMOS_LLVM_TAG:-llvm-21.1.8-abi2-r0}"
+MUSL_TAG="${WASMOS_MUSL_TAG:-musl-1.2.5-abi2-r0}"
+LIBCXX_TAG="${WASMOS_LIBCXX_TAG:-libcxx-21.1.8-abi2-r0}"
+RUSTC_TAG="${WASMOS_RUSTC_TAG:-rustc-1.94.1-abi2-r0}"
 
 while [ "$#" -gt 0 ]; do
     case "$1" in

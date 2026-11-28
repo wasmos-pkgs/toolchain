@@ -13,8 +13,8 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 CRATE="$HERE/safepoint"
 VENDOR="$CRATE/vendor"
 MANIFEST="$HERE/../src/crates/postlink/Cargo.toml"
-REV="$(sed -n 's/^wasmos-abi = .*rev = "\([0-9a-f]*\)".*/\1/p' "$MANIFEST")"
-[ -n "$REV" ] || { echo "no wasmos-abi rev in $MANIFEST" >&2; exit 1; }
+REV="$(sed -nE 's/^wasmos-abi = .*(tag|rev) = "([^"]+)".*/\2/p' "$MANIFEST")"
+[ -n "$REV" ] || { echo "no wasmos-abi tag or rev in $MANIFEST" >&2; exit 1; }
 VERSION=49.0.6
 
 mkdir -p "$VENDOR"

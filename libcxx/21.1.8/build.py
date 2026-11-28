@@ -252,7 +252,8 @@ int main() {
         "name": cfg["name"],
         "tag": tag,
         "upstream_version": cfg["upstream_version"],
-        "submilli_version": cfg["submilli_version"],
+        "abi": common.abi_major(cfg),
+        "rev": common.tool_rev(cfg),
         "triple": TRIPLE,
     }
     (stage / "libcxx.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")

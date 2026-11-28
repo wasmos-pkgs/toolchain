@@ -190,25 +190,27 @@ def push_oci_archive(
     layer_digest, layer_size = upload_blob_file(repo, token, archive)
 
     now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    config_doc = {
-        "created": now,
-        "architecture": arch,
-        "os": os_name,
-        "config": {},
-        "rootfs": {
-            "type": "layers",
-            "diff_ids": [diff_id],
-        },
-    }
-    config_bytes = json.dumps(config_doc, separators=(",", ":")).encode("utf-8")
-    config_digest, config_size = upload_blob_bytes(repo, token, config_bytes)
-
     manifest_annotations = {
         "org.opencontainers.image.source": SOURCE_URL,
         "org.opencontainers.image.created": now,
     }
     if annotations:
         manifest_annotations.update(annotations)
+
+    config_doc = {
+        "created": now,
+        "architecture": arch,
+        "os": os_name,
+        "config": {
+            "Labels": dict(manifest_annotations),
+        },
+        "rootfs": {
+            "type": "layers",
+            "diff_ids": [diff_id],
+        },
+    }
+    config_bytes = json.dumps(config_doc, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    config_digest, config_size = upload_blob_bytes(repo, token, config_bytes)
 
     manifest_doc = {
         "schemaVersion": 2,

@@ -407,7 +407,8 @@ def main() -> None:
         "name": cfg["name"],
         "tag": tag,
         "upstream_version": cfg["upstream_version"],
-        "submilli_version": cfg["submilli_version"],
+        "abi": common.abi_major(cfg),
+        "rev": common.tool_rev(cfg),
         "llvm_targets": llvm_targets,
         "host": target_host,
     }
@@ -455,7 +456,7 @@ def main() -> None:
 
     dist = args.dist_dir.resolve()
     common.pack_tar_zst(runtime_prefix, dist / f"{tag}-{target_host}.tar.zst")
-    dev_tag = f"llvm-dev-{cfg['upstream_version']}_submilli-{cfg['submilli_version']}"
+    dev_tag = common.dev_release_tag(cfg)
     common.pack_tar_zst(dev_prefix, dist / f"{dev_tag}-{target_host}.tar.zst")
 
 

@@ -1,7 +1,8 @@
 [tool]
 name = "libcxx"
 upstream_version = "21.1.8"
-submilli_version = "0.1"
+abi = 2
+rev = 0
 description = "LLVM 21.1.8 libc++ and libc++abi C++20 runtime libraries and headers for wasm64-submilli-linux-musl"
 llvm_repo = "https://github.com/llvm/llvm-project.git"
 llvm_tag = "llvmorg-21.1.8"

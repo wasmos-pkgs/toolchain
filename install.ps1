@@ -15,11 +15,11 @@ param(
 $ErrorActionPreference = "Stop"
 
 $HostId = "windows-amd64"
-$PostlinkTag = if ($env:WASMOS_POSTLINK_TAG) { $env:WASMOS_POSTLINK_TAG } else { "postlink-0.1.0_submilli-0.1" }
-$LlvmTag     = if ($env:WASMOS_LLVM_TAG)     { $env:WASMOS_LLVM_TAG }     else { "llvm-21.1.8_submilli-0.1" }
-$MuslTag     = if ($env:WASMOS_MUSL_TAG)     { $env:WASMOS_MUSL_TAG }     else { "musl-1.2.5_submilli-0.1" }
-$LibcxxTag   = if ($env:WASMOS_LIBCXX_TAG)   { $env:WASMOS_LIBCXX_TAG }   else { "libcxx-21.1.8_submilli-0.1" }
-$RustcTag    = if ($env:WASMOS_RUSTC_TAG)    { $env:WASMOS_RUSTC_TAG }    else { "rustc-1.94.1_submilli-0.1" }
+$PostlinkTag = if ($env:WASMOS_POSTLINK_TAG) { $env:WASMOS_POSTLINK_TAG } else { "postlink-0.1.0-abi2-r0" }
+$LlvmTag     = if ($env:WASMOS_LLVM_TAG)     { $env:WASMOS_LLVM_TAG }     else { "llvm-21.1.8-abi2-r0" }
+$MuslTag     = if ($env:WASMOS_MUSL_TAG)     { $env:WASMOS_MUSL_TAG }     else { "musl-1.2.5-abi2-r0" }
+$LibcxxTag   = if ($env:WASMOS_LIBCXX_TAG)   { $env:WASMOS_LIBCXX_TAG }   else { "libcxx-21.1.8-abi2-r0" }
+$RustcTag    = if ($env:WASMOS_RUSTC_TAG)    { $env:WASMOS_RUSTC_TAG }    else { "rustc-1.94.1-abi2-r0" }
 
 $ZstdCmd = Get-Command zstd -ErrorAction SilentlyContinue
 $TarCmd  = Get-Command tar  -ErrorAction SilentlyContinue

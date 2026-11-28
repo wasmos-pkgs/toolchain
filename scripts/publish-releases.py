@@ -161,7 +161,7 @@ def main() -> None:
         if collisions and not allow_overwrite:
             raise SystemExit(
                 f"Immutable release policy: release '{tag}' already contains assets {collisions}. "
-                f"Bump submilli_version in {rel['tool']}/tool.toml to publish a new immutable release."
+                f"Bump rev (or abi) in {rel['tool']}/tool.toml to publish a new immutable release."
             )
         for f in files:
             checksums[f.name] = hashlib.sha256(f.read_bytes()).hexdigest()
@@ -199,16 +199,23 @@ def main() -> None:
                 suffix = stem.split(f"{tag.replace('llvm-', 'llvm-dev-', 1)}-", 1)[-1]
             os_name, arch = ("linux", "wasm64") if suffix == "wasm64" else suffix.split("-", 1)
             oci_tag = f"{tag}-{suffix}"
+            oci_ann = {
+                "org.opencontainers.image.version": tag,
+                "org.opencontainers.image.description": desc,
+            }
+            if "abi" in rel:
+                oci_ann["org.wasmos.abi"] = str(rel["abi"])
+            if "rev" in rel:
+                oci_ann["org.wasmos.tool.rev"] = str(rel["rev"])
+            if rel.get("abi_tag"):
+                oci_ann["org.wasmos.abi.tag"] = str(rel["abi_tag"])
             oci.push_oci_archive(
                 repo_name,
                 [oci_tag],
                 f,
                 arch=arch,
                 os_name=os_name,
-                annotations={
-                    "org.opencontainers.image.version": tag,
-                    "org.opencontainers.image.description": desc,
-                },
+                annotations=oci_ann,
             )
 
 
