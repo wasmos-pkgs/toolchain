@@ -731,3 +731,37 @@ fn instructions_outside_the_abi_are_rejected() {
         "memory.atomic.notify"
     );
 }
+
+/// libc's signal poll calls handlers through function pointers and is itself called at the end
+/// of every syscall wrapper. A handler-shaped function that forks must not drag the poll, and
+/// with it every caller of every syscall, into fork instrumentation: the kernel refuses `fork`
+/// inside a handler, so nothing ever unwinds through the poll.
+#[test]
+fn signal_poll_is_a_barrier_for_fork_reachability() {
+    let wasm = fixture(
+        "",
+        r#"(type $handler (func (param i32)))
+           (table $t i64 4 4 funcref)
+           (elem (table $t) (i64.const 2) func $forking_handler)
+           ;; shaped like a signal handler, and it forks
+           (func $forking_handler (type $handler)
+             (call $put (i64.const 5) (call $fork)))
+           ;; stands in for libc's __submilli_signal_poll: calls a handler by pointer
+           (func $poll (export "__submilli_signal_poll")
+             (if (i64.ne (i64.load (i64.const 0x10200)) (i64.const 0))
+               (then (call_indirect $t (type $handler) (i32.const 10) (i64.const 2)))))
+           ;; stands in for a syscall wrapper: everything calls the poll
+           (func $wrapper (call $poll))
+           (func $leaf (result i64) (call $wrapper) (i64.const 1))
+           (func $start
+             (call $wrapper)
+             (call $put (i64.const 0) (i64.add (call $leaf) (call $fork))))"#,
+    );
+    let (_, stats) = rewrite_module(&wasm).unwrap();
+    assert!(stats.instrumented);
+    // Only `$start` and `$forking_handler` can complete a fork. `$poll`, `$wrapper` and
+    // `$leaf` are left alone.
+    assert_eq!(stats.fork_reachable_functions, 2);
+    // And the program still behaves the same through a fork.
+    let _ = differential(&wasm, 1);
+}

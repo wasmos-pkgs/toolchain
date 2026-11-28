@@ -249,6 +249,13 @@ jobs:
           if [[ -d deps-dist ]]; then DEPS_FLAG="--deps-dir deps-dist"; fi
           python3 "${{ matrix.tool }}/build.py" --dist-dir dist $DEPS_FLAG
 
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      # libc's side of signal delivery, run against a host that plays the kernel.
+      - name: Test signals
+        run: sh "${{ matrix.tool }}/tests/run-sigtest.sh"
+
       - name: Upload musl artifact
         uses: actions/upload-artifact@v4
         with:

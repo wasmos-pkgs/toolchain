@@ -1,0 +1,12 @@
+[package]
+name = "sigtest"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+description = "Runs libc's side of ABI v2 signal delivery against a host that plays the kernel"
+
+[dependencies]
+wasmtime = { version = "49", default-features = false, features = ["cranelift", "runtime", "std", "threads", "gc", "gc-drc"] }
+
+[workspace]

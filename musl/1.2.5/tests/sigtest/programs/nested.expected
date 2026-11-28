@@ -1,0 +1,9 @@
+[kernel sees sig_depth=0]
+first in
+[kernel sees sig_depth=1]
+second
+[kernel sees sig_depth=2]
+first out
+[kernel sees sig_depth=1]
+[kernel sees sig_depth=0]
+status 0

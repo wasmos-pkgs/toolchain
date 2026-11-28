@@ -1,10 +1,6 @@
 #include <features.h>
 #include "libc.h"
 
-/* Per-thread 128-byte kernel control block in TLS (exported as TLS offset global). */
-__thread unsigned char __submilli_kernel_block[128]
-	__attribute__((__aligned__(16), __visibility__("default")));
-
 extern void __wasm_call_ctors(void);
 int __main_argc_argv(int, char **);
 weak void _fini(void);
@@ -26,8 +22,6 @@ __attribute__((__noinline__)) static void _start_c(long *p)
 {
 	int argc = (int)p[0];
 	char **argv = (void *)(p + 1);
-	/* Keep __submilli_kernel_block live across linker GC. */
-	__asm__ __volatile__("" : : "r"(__submilli_kernel_block) : "memory");
 	__libc_start_main(__submilli_call_main, argc, argv, _init, _fini, 0);
 }
 

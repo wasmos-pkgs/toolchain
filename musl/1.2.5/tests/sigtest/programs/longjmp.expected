@@ -1,0 +1,9 @@
+handler
+[kernel sees sig_depth=1]
+jumped with 7
+[kernel sees sig_depth=0]
+USR1 blocked 0
+handler
+[kernel sees sig_depth=1]
+[kernel sees sig_depth=0]
+status 0

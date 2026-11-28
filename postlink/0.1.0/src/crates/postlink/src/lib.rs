@@ -19,8 +19,9 @@ use wasm_encoder::{
 };
 use wasmos_abi::syscalls::{lookup_by_import_name, LINUX_MODULE};
 use wasmos_abi::{
-    kernel_block, TargetHeader, SUBMILLI_KERNEL_BLOCK_IMPORT, SUBMILLI_MODULE, TARGET_ABI_MAJOR,
-    TARGET_ABI_MINOR, TARGET_PROFILE_WASM64_MUSL, TARGET_SECTION_NAME,
+    kernel_block, TargetHeader, EXPORT_SIGNAL_POLL, SUBMILLI_KERNEL_BLOCK_IMPORT,
+    SUBMILLI_MODULE, TARGET_ABI_MAJOR, TARGET_ABI_MINOR, TARGET_PROFILE_WASM64_MUSL,
+    TARGET_SECTION_NAME,
 };
 use wasmparser::{
     BinaryReader, BinaryReaderError, BlockType, Catch, CodeSectionReader, CompositeInnerType,
@@ -409,8 +410,11 @@ fn analyze_module(
                             let is_process_fork = import.module == LINUX_MODULE
                                 && lookup_by_import_name(import.name)
                                     .is_some_and(|spec| spec.is_process_fork);
+                            // The signal poll never completes a fork: see
+                            // `compute_fork_reachable`.
                             let may_fork_cross_dso = !is_process_fork
                                 && import.module == "env"
+                                && import.name != EXPORT_SIGNAL_POLL
                                 && (external_fork_syms.contains(import.name)
                                     || (has_dylink_hint
                                         && !known_so_exports.contains(import.name)));
@@ -604,6 +608,18 @@ fn compute_fork_reachable(
         return Ok((fork_funcs, BTreeSet::new()));
     }
 
+    // `__submilli_signal_poll` calls signal handlers through function pointers, and libc
+    // calls it at the end of every syscall wrapper. By signature alone, one handler-shaped
+    // function that forks would make the poll, every syscall wrapper and all their callers
+    // fork-reachable. They are not: the kernel refuses `fork` while a handler is running
+    // (`docs/abi.md` section 8.3), so no unwind ever passes through the poll. It is a barrier.
+    let barrier: BTreeSet<u32> = info
+        .exported_funcs
+        .iter()
+        .filter(|(name, _)| name == EXPORT_SIGNAL_POLL)
+        .map(|&(_, idx)| idx)
+        .collect();
+
     // Build reverse call graph among all functions.
     let imp_count = info.imported_funcs.len();
     let mut reverse_edges: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
@@ -620,7 +636,7 @@ fn compute_fork_reachable(
         }
         if let Some(sigs) = info.indirect_sig_calls.get(def_idx) {
             for sig in sigs {
-                if extra_indirect_sigs.contains(sig) {
+                if extra_indirect_sigs.contains(sig) && !barrier.contains(&caller) {
                     fork_funcs.insert(caller);
                 }
                 if let Some(targets) = info.address_taken_by_sig.get(sig) {
@@ -636,7 +652,7 @@ fn compute_fork_reachable(
     while let Some(callee) = queue.pop_front() {
         if let Some(callers) = reverse_edges.get(&callee) {
             for &caller in callers {
-                if fork_funcs.insert(caller) {
+                if !barrier.contains(&caller) && fork_funcs.insert(caller) {
                     queue.push_back(caller);
                 }
             }
