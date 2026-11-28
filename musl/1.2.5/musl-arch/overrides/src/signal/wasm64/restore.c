@@ -57,8 +57,15 @@ static inline __attribute__((__always_inline__)) void set_sp(uintptr_t sp)
 /* Runs every deliverable handler, then returns. A handler may leave through siglongjmp or
  * longjmp, in which case this function does not return; the jump restores `sig_depth`.
  *
- * Exported: postlink's loop polls call it, and the kernel calls it on behalf of RV64 code. */
-__attribute__((__visibility__("default"), __export_name__("__submilli_signal_poll")))
+ * Exported: postlink's loop polls call it, and the kernel calls it on behalf of RV64 code.
+ *
+ * Never inlined. The calls to handlers must stay inside this function, which postlink knows
+ * by its export name and leaves out of fork analysis (docs/abi.md section 8.2). A copy of the
+ * body inlined into __submilli_syscall_again would put those calls into a function that every
+ * syscall wrapper calls, and then one handler-shaped function that forks makes every caller
+ * of every syscall fork-instrumented: 1392 of busybox's 1867 functions, against 335. */
+__attribute__((__visibility__("default"), __export_name__("__submilli_signal_poll"),
+               __noinline__))
 void __submilli_signal_poll(void)
 {
 	for (;;) {

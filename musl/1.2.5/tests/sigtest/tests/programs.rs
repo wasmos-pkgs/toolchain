@@ -89,3 +89,67 @@ fn sigsuspend() {
 fn ucmask() {
     check("ucmask", b"");
 }
+
+/// The calls to signal handlers are made by `__submilli_signal_poll` and by no other function.
+///
+/// postlink leaves the poll out of fork analysis, by its export name (docs/abi.md section
+/// 8.2). If the compiler inlines the poll's body into the syscall epilogue, the handler calls
+/// land in a function that every syscall wrapper calls, and a program with one handler-shaped
+/// function that forks gets nearly every function instrumented for fork. So: the one function
+/// that asks the kernel for a signal to deliver must be the exported poll.
+#[test]
+fn handlers_are_called_only_from_the_poll() {
+    use wasmparser::{ExternalKind, Operator, Parser, Payload, TypeRef};
+
+    let wasm = compile("raise");
+    let mut imported_funcs = 0_u32;
+    let mut sigdeliver = None;
+    let mut poll = None;
+    let mut callers = Vec::new();
+    let mut next_defined = 0_u32;
+    for payload in Parser::new(0).parse_all(&wasm) {
+        match payload.expect("parse the program") {
+            Payload::ImportSection(reader) => {
+                for import in reader.into_imports() {
+                    let import = import.expect("import");
+                    if matches!(import.ty, TypeRef::Func(_)) {
+                        if import.module == "linux" && import.name == "SYS_sigdeliver" {
+                            sigdeliver = Some(imported_funcs);
+                        }
+                        imported_funcs += 1;
+                    }
+                }
+            }
+            Payload::ExportSection(reader) => {
+                for export in reader {
+                    let export = export.expect("export");
+                    if export.kind == ExternalKind::Func && export.name == "__submilli_signal_poll"
+                    {
+                        poll = Some(export.index);
+                    }
+                }
+            }
+            Payload::CodeSectionEntry(body) => {
+                let func = imported_funcs + next_defined;
+                next_defined += 1;
+                let mut ops = body.get_operators_reader().expect("function body");
+                while !ops.eof() {
+                    if let Operator::Call { function_index } = ops.read().expect("operator") {
+                        if Some(function_index) == sigdeliver && !callers.contains(&func) {
+                            callers.push(func);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let poll = poll.expect("the program exports __submilli_signal_poll");
+    assert!(sigdeliver.is_some(), "the program imports linux.SYS_sigdeliver");
+    assert_eq!(
+        callers,
+        [poll],
+        "SYS_sigdeliver is called outside __submilli_signal_poll (function {poll}): \
+         the poll was inlined"
+    );
+}

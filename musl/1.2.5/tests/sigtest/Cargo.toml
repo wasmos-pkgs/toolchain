@@ -9,4 +9,8 @@ description = "Runs libc's side of ABI v2 signal delivery against a host that pl
 [dependencies]
 wasmtime = { version = "49", default-features = false, features = ["cranelift", "runtime", "std", "threads", "gc", "gc-drc"] }
 
+[dev-dependencies]
+# To look inside a compiled program. The version wasmtime already brings in.
+wasmparser = "0.258"
+
 [workspace]
