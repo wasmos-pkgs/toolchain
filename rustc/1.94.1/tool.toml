@@ -1,0 +1,10 @@
+[tool]
+name = "rustc"
+upstream_version = "1.94.1"
+submilli_version = "0.1"
+description = "Rust 1.94.1 compiler and precompiled std/proc_macro/test with built-in wasm64-submilli-linux-musl target"
+upstream_repo = "https://github.com/rust-lang/rust.git"
+upstream_tag = "1.94.1"
+libc_version = "0.2.178"
+hosts = ["linux-amd64", "linux-arm64", "darwin-arm64", "windows-amd64"]
+deps = ["postlink/0.1.0", "llvm/21.1.8", "musl/1.2.5"]

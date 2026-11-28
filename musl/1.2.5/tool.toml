@@ -1,0 +1,13 @@
+[tool]
+name = "musl"
+upstream_version = "1.2.5"
+submilli_version = "0.1"
+description = "musl 1.2.5 (arch/wasm64 libc.a + libc.so), Linux 6.12 UAPI headers, and LLVM 21.1.8 compiler-rt builtins"
+musl_repo = "https://github.com/kraj/musl.git"
+musl_tag = "v1.2.5"
+linux_repo = "https://github.com/torvalds/linux.git"
+linux_tag = "v6.12"
+llvm_repo = "https://github.com/llvm/llvm-project.git"
+llvm_tag = "llvmorg-21.1.8"
+hosts = ["wasm64"]
+deps = ["postlink/0.1.0", "llvm/21.1.8"]

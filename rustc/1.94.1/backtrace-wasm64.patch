@@ -1,0 +1,12 @@
+diff --git a/src/backtrace/mod.rs b/src/backtrace/mod.rs
+index 2a36214..9c0ea2c 100644
+--- a/src/backtrace/mod.rs
++++ b/src/backtrace/mod.rs
+@@ -175,6 +175,7 @@ cfg_if::cfg_if! {
+             all(
+                 unix,
+                 not(target_os = "emscripten"),
++                not(target_arch = "wasm64"),
+                 not(all(target_os = "ios", target_arch = "arm")),
+             ),
+             all(

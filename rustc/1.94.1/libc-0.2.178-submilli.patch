@@ -1,0 +1,70 @@
+diff -ruN a/build.rs b/build.rs
+--- a/build.rs	2006-07-24 04:21:28
++++ b/build.rs	2026-11-28 08:36:27
+@@ -101,7 +101,7 @@
+     let musl_v1_2_3 = env::var("RUST_LIBC_UNSTABLE_MUSL_V1_2_3").is_ok();
+     println!("cargo:rerun-if-env-changed=RUST_LIBC_UNSTABLE_MUSL_V1_2_3");
+     // loongarch64 and ohos have already updated
+-    if musl_v1_2_3 || target_arch == "loongarch64" || target_env == "ohos" {
++    if musl_v1_2_3 || target_arch == "loongarch64" || target_arch == "wasm64" || target_env == "ohos" {
+         // FIXME(musl): enable time64 api as well
+         set_cfg("musl_v1_2_3");
+     }
+diff -ruN a/src/primitives.rs b/src/primitives.rs
+--- a/src/primitives.rs	2006-07-24 04:21:28
++++ b/src/primitives.rs	2026-11-28 08:43:25
+@@ -82,7 +82,7 @@
+ pub type uint64_t = u64;
+ 
+ cfg_if! {
+-    if #[cfg(all(target_arch = "aarch64", not(target_os = "windows")))] {
++    if #[cfg(all(any(target_arch = "aarch64", target_arch = "wasm64"), not(target_os = "windows")))] {
+         /// C `__int128` (a GCC extension that's part of many ABIs)
+         pub type __int128 = i128;
+         /// C `unsigned __int128` (a GCC extension that's part of many ABIs)
+diff -ruN a/src/unix/linux_like/linux/mod.rs b/src/unix/linux_like/linux/mod.rs
+--- a/src/unix/linux_like/linux/mod.rs	2006-07-24 04:21:28
++++ b/src/unix/linux_like/linux/mod.rs	2026-11-28 08:36:27
+@@ -1133,7 +1133,8 @@
+             target_arch = "aarch64",
+             target_arch = "riscv64",
+             target_arch = "riscv32",
+-            target_arch = "loongarch64"
++            target_arch = "loongarch64",
++            target_arch = "wasm64"
+         ),
+         repr(align(4))
+     )]
+@@ -1149,7 +1150,8 @@
+             target_arch = "aarch64",
+             target_arch = "riscv64",
+             target_arch = "riscv32",
+-            target_arch = "loongarch64"
++            target_arch = "loongarch64",
++            target_arch = "wasm64"
+         )),
+         repr(align(8))
+     )]
+diff -ruN a/src/unix/linux_like/linux/musl/b64/mod.rs b/src/unix/linux_like/linux/musl/b64/mod.rs
+--- a/src/unix/linux_like/linux/musl/b64/mod.rs	2006-07-24 04:21:28
++++ b/src/unix/linux_like/linux/musl/b64/mod.rs	2026-11-28 08:36:27
+@@ -58,7 +58,7 @@
+ pub const __SIZEOF_PTHREAD_BARRIER_T: usize = 32;
+ 
+ cfg_if! {
+-    if #[cfg(target_arch = "aarch64")] {
++    if #[cfg(any(target_arch = "aarch64", target_arch = "wasm64"))] {
+         mod aarch64;
+         pub use self::aarch64::*;
+     } else if #[cfg(target_arch = "mips64")] {
+diff -ruN a/src/unix/linux_like/linux/musl/mod.rs b/src/unix/linux_like/linux/musl/mod.rs
+--- a/src/unix/linux_like/linux/musl/mod.rs	2006-07-24 04:21:28
++++ b/src/unix/linux_like/linux/musl/mod.rs	2026-11-28 08:36:27
+@@ -873,6 +873,7 @@
+         target_arch = "loongarch64",
+         // musl-linux ABI for wasm32 follows b64 convention
+         target_arch = "wasm32",
++        target_arch = "wasm64",
+     ))] {
+         mod b64;
+         pub use self::b64::*;

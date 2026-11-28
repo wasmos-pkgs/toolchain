@@ -1,0 +1,390 @@
+name: Toolchain CI
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**/*.md"
+  pull_request:
+    paths-ignore:
+      - "**/*.md"
+  workflow_dispatch:
+    inputs:
+      tools:
+        description: "Comma-separated tools (e.g. 'llvm/21.1.8,rustc/1.94.1') or 'all'"
+        type: string
+        default: "all"
+      hosts:
+        description: "Comma-separated hosts (linux-amd64,linux-arm64,darwin-arm64,windows-amd64) or 'all'"
+        type: string
+        default: "all"
+      expand_deps:
+        description: "Also rebuild downstream dependent tools"
+        type: boolean
+        default: true
+      publish:
+        description: "Publish GitHub Releases and GHCR OCI artifacts"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+  packages: write
+
+concurrency:
+  group: toolchain-ci-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  WASMOS_OCI_ORG: wasmos-pkgs
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      has_changes: ${{ steps.plan.outputs.has_changes }}
+      postlink_matrix: ${{ steps.plan.outputs.postlink_matrix }}
+      llvm_matrix: ${{ steps.plan.outputs.llvm_matrix }}
+      musl_matrix: ${{ steps.plan.outputs.musl_matrix }}
+      rustc_matrix: ${{ steps.plan.outputs.rustc_matrix }}
+      releases: ${{ steps.plan.outputs.releases }}
+      should_push: ${{ steps.mode.outputs.should_push }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - id: mode
+        run: |
+          if [[ "${{ github.event_name }}" == "push" && "${{ github.ref }}" == "refs/heads/main" ]]; then
+            echo "should_push=true" >> "$GITHUB_OUTPUT"
+          elif [[ "${{ github.event_name }}" == "workflow_dispatch" && "${{ inputs.publish }}" == "true" ]]; then
+            echo "should_push=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_push=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - id: plan
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            EXPAND_FLAG="--expand-deps"
+            if [[ "${{ inputs.expand_deps }}" != "true" ]]; then
+              EXPAND_FLAG="--no-expand-deps"
+            fi
+            python3 scripts/plan-ci.py --tools "${{ inputs.tools }}" --hosts "${{ inputs.hosts }}" $EXPAND_FLAG
+          elif [[ "${{ github.event_name }}" == "pull_request" ]]; then
+            python3 scripts/plan-ci.py --base "${{ github.event.pull_request.base.sha }}" --head "${{ github.event.pull_request.head.sha }}"
+          else
+            python3 scripts/plan-ci.py --base "${{ github.event.before }}" --head "${{ github.sha }}"
+          fi
+
+  postlink:
+    needs: plan
+    if: needs.plan.outputs.postlink_matrix != '[]'
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.plan.outputs.postlink_matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install zstd (Linux)
+        if: startsWith(matrix.host, 'linux-')
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends zstd
+
+      - name: Install zstd (macOS)
+        if: startsWith(matrix.host, 'darwin-')
+        run: brew install zstd
+
+      - name: Install zstd (Windows)
+        if: startsWith(matrix.host, 'windows-')
+        shell: pwsh
+        run: choco install zstandard -y
+
+      - name: Build ${{ matrix.tool }} (${{ matrix.host }})
+        shell: bash
+        run: python3 "${{ matrix.tool }}/build.py" --dist-dir dist
+
+      - name: Upload postlink artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: postlink-${{ matrix.tag }}-${{ matrix.host }}
+          path: dist/*.tar.zst
+          retention-days: 2
+
+  llvm:
+    needs: plan
+    if: needs.plan.outputs.llvm_matrix != '[]'
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.plan.outputs.llvm_matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build deps (Linux)
+        if: startsWith(matrix.host, 'linux-')
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build ccache lld zstd git python3
+
+      - name: Install build deps (macOS)
+        if: startsWith(matrix.host, 'darwin-')
+        run: brew install cmake ninja ccache zstd
+
+      - name: Install build deps (Windows)
+        if: startsWith(matrix.host, 'windows-')
+        shell: pwsh
+        run: choco install ninja zstandard sccache -y
+
+      - name: Setup MSVC environment (Windows)
+        if: startsWith(matrix.host, 'windows-')
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Restore ccache (Unix)
+        if: "!startsWith(matrix.host, 'windows-')"
+        id: ccache-restore
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: llvm-ccache-${{ matrix.host }}-${{ hashFiles(format('{0}/**', matrix.tool)) }}
+          restore-keys: |
+            llvm-ccache-${{ matrix.host }}-
+
+      - name: Restore sccache (Windows)
+        if: startsWith(matrix.host, 'windows-')
+        id: sccache-restore
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ github.workspace }}/.sccache
+          key: llvm-sccache-${{ matrix.host }}-${{ hashFiles(format('{0}/**', matrix.tool)) }}
+          restore-keys: |
+            llvm-sccache-${{ matrix.host }}-
+
+      - name: Build ${{ matrix.tool }} (${{ matrix.host }})
+        shell: bash
+        env:
+          CCACHE_DIR: ${{ github.workspace }}/.ccache
+          CCACHE_MAXSIZE: 4G
+          SCCACHE_DIR: ${{ github.workspace }}/.sccache
+          SCCACHE_CACHE_SIZE: 4G
+        run: |
+          if command -v ccache >/dev/null 2>&1; then ccache --zero-stats; fi
+          python3 "${{ matrix.tool }}/build.py" --dist-dir dist
+          if command -v ccache >/dev/null 2>&1; then ccache --show-stats; fi
+          if command -v sccache >/dev/null 2>&1; then sccache --show-stats; fi
+
+      - name: Save ccache (Unix)
+        if: always() && !startsWith(matrix.host, 'windows-') && steps.ccache-restore.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: llvm-ccache-${{ matrix.host }}-${{ hashFiles(format('{0}/**', matrix.tool)) }}
+
+      - name: Save sccache (Windows)
+        if: always() && startsWith(matrix.host, 'windows-') && steps.sccache-restore.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ github.workspace }}/.sccache
+          key: llvm-sccache-${{ matrix.host }}-${{ hashFiles(format('{0}/**', matrix.tool)) }}
+
+      - name: Upload LLVM artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: llvm-${{ matrix.tag }}-${{ matrix.host }}
+          path: dist/*.tar.zst
+          retention-days: 2
+
+  musl:
+    needs: [plan, postlink, llvm]
+    if: always() && needs.plan.outputs.musl_matrix != '[]' && (needs.postlink.result == 'success' || needs.postlink.result == 'skipped') && (needs.llvm.result == 'success' || needs.llvm.result == 'skipped')
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.plan.outputs.musl_matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install host tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends make zstd git python3
+
+      - name: Download postlink & llvm artifacts for linux-amd64
+        if: needs.postlink.result == 'success' || needs.llvm.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          pattern: "*-linux-amd64"
+          path: deps-dist
+          merge-multiple: true
+
+      - name: Build ${{ matrix.tool }} (wasm64)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          DEPS_FLAG=""
+          if [[ -d deps-dist ]]; then DEPS_FLAG="--deps-dir deps-dist"; fi
+          python3 "${{ matrix.tool }}/build.py" --dist-dir dist $DEPS_FLAG
+
+      - name: Upload musl artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: musl-${{ matrix.tag }}-wasm64
+          path: dist/*.tar.zst
+          retention-days: 2
+
+  rustc:
+    needs: [plan, postlink, llvm, musl]
+    if: always() && needs.plan.outputs.rustc_matrix != '[]' && (needs.postlink.result == 'success' || needs.postlink.result == 'skipped') && (needs.llvm.result == 'success' || needs.llvm.result == 'skipped') && (needs.musl.result == 'success' || needs.musl.result == 'skipped')
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.plan.outputs.rustc_matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build deps (Linux)
+        if: startsWith(matrix.host, 'linux-')
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential cmake ninja-build zstd git curl python3
+
+      - name: Install build deps (macOS)
+        if: startsWith(matrix.host, 'darwin-')
+        run: brew install cmake ninja zstd
+
+      - name: Install build deps (Windows)
+        if: startsWith(matrix.host, 'windows-')
+        shell: pwsh
+        run: choco install ninja zstandard -y
+
+      - name: Setup MSVC environment (Windows)
+        if: startsWith(matrix.host, 'windows-')
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Download host postlink & llvm artifacts
+        if: needs.postlink.result == 'success' || needs.llvm.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          pattern: "*-${{ matrix.host }}"
+          path: deps-dist
+          merge-multiple: true
+
+      - name: Download musl wasm64 artifact
+        if: needs.musl.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          pattern: "musl-*-wasm64"
+          path: deps-dist
+          merge-multiple: true
+
+      - name: Build ${{ matrix.tool }} (${{ matrix.host }})
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          DEPS_FLAG=""
+          if [[ -d deps-dist ]]; then DEPS_FLAG="--deps-dir deps-dist"; fi
+          python3 "${{ matrix.tool }}/build.py" --dist-dir dist $DEPS_FLAG
+
+      - name: Upload rustc artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustc-${{ matrix.tag }}-${{ matrix.host }}
+          path: dist/*.tar.zst
+          retention-days: 2
+
+  publish-releases:
+    needs: [plan, postlink, llvm, musl, rustc]
+    if: |
+      always() &&
+      needs.plan.outputs.should_push == 'true' &&
+      needs.plan.outputs.releases != '[]' &&
+      (needs.postlink.result == 'success' || needs.postlink.result == 'skipped') &&
+      (needs.llvm.result == 'success' || needs.llvm.result == 'skipped') &&
+      (needs.musl.result == 'success' || needs.musl.result == 'skipped') &&
+      (needs.rustc.result == 'success' || needs.rustc.result == 'skipped')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download all built artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: all-dist
+          merge-multiple: true
+
+      - name: Publish GitHub Releases and GHCR OCI artifacts
+        env:
+          RELEASES_JSON: ${{ needs.plan.outputs.releases }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GHCR_USER: ${{ github.actor }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, subprocess, sys
+          sys.path.insert(0, "scripts")
+          import oci
+
+          releases = json.loads(os.environ["RELEASES_JSON"])
+          dist = pathlib.Path("all-dist")
+          org = os.environ["WASMOS_OCI_ORG"]
+
+          for rel in releases:
+              name = rel["name"]
+              tag = rel["tag"]
+              desc = rel["description"]
+              files = sorted(dist.glob(f"{tag}-*.tar.zst"))
+              if name == "llvm":
+                  dev_prefix = tag.replace("llvm-", "llvm-dev-", 1)
+                  files.extend(sorted(dist.glob(f"{dev_prefix}-*.tar.zst")))
+              if not files:
+                  print(f"No artifacts found for {tag}, skipping", flush=True)
+                  continue
+
+              sums_file = dist / f"{tag}-SHA256SUMS.txt"
+              lines = []
+              for f in files:
+                  h = hashlib.sha256(f.read_bytes()).hexdigest()
+                  lines.append(f"{h}  {f.name}")
+              sums_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+              # Create or update GitHub Release
+              exists = subprocess.run(["gh", "release", "view", tag], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+              if exists.returncode != 0:
+                  subprocess.run(
+                      ["gh", "release", "create", tag, "--title", tag, "--notes", desc, *(str(f) for f in files), str(sums_file)],
+                      check=True,
+                  )
+              else:
+                  subprocess.run(
+                      ["gh", "release", "upload", tag, "--clobber", *(str(f) for f in files), str(sums_file)],
+                      check=True,
+                  )
+
+              # Also push each archive to GHCR OCI for fast CI consumption
+              for f in files:
+                  stem = f.name[:-len(".tar.zst")]
+                  suffix = stem.split(f"{tag}-", 1)[-1] if stem.startswith(f"{tag}-") else stem
+                  repo_name = f"{org}/toolchain-{name}"
+                  if stem.startswith("llvm-dev-"):
+                      repo_name = f"{org}/toolchain-llvm-dev"
+                      suffix = stem.split(f"{tag.replace('llvm-', 'llvm-dev-', 1)}-", 1)[-1]
+                  os_name, arch = ("linux", "wasm64") if suffix == "wasm64" else suffix.split("-", 1)
+                  oci_tag = f"{tag}-{suffix}"
+                  oci.push_oci_archive(
+                      repo_name,
+                      [oci_tag, f"latest-{suffix}"],
+                      f,
+                      arch=arch,
+                      os_name=os_name,
+                      annotations={
+                          "org.opencontainers.image.version": tag,
+                          "org.opencontainers.image.description": desc,
+                      },
+                  )
+          PY

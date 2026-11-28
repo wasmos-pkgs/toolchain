@@ -1,0 +1,196 @@
+diff --git a/compiler/rustc_target/src/spec/mod.rs b/compiler/rustc_target/src/spec/mod.rs
+index 57effe3a..5ea492e4 100644
+--- a/compiler/rustc_target/src/spec/mod.rs
++++ b/compiler/rustc_target/src/spec/mod.rs
+@@ -1638,6 +1638,7 @@ fn $module() {
+     ("wasm32-wasip3", wasm32_wasip3),
+     ("wasm32-wasip1-threads", wasm32_wasip1_threads),
+     ("wasm32-wali-linux-musl", wasm32_wali_linux_musl),
++    ("wasm64-submilli-linux-musl", wasm64_submilli_linux_musl),
+     ("wasm64-unknown-unknown", wasm64_unknown_unknown),
+ 
+     ("thumbv6m-none-eabi", thumbv6m_none_eabi),
+diff --git a/compiler/rustc_target/src/spec/targets/wasm64_submilli_linux_musl.rs b/compiler/rustc_target/src/spec/targets/wasm64_submilli_linux_musl.rs
+new file mode 100644
+index 00000000..ea6016ff
+--- /dev/null
++++ b/compiler/rustc_target/src/spec/targets/wasm64_submilli_linux_musl.rs
+@@ -0,0 +1,55 @@
++//! The `wasm64-submilli-linux-musl` target is a 64-bit WebAssembly (`memory64`)
++//! Linux/musl target for the Submilli WasmOS application kernel.
++
++use crate::spec::{
++    Arch, BinaryFormat, Cc, Env, LinkSelfContainedDefault, LinkerFlavor, Os, PanicStrategy,
++    RelocModel, Target, TargetMetadata, TargetOptions, cvs,
++};
++
++pub(crate) fn target() -> Target {
++    let options = TargetOptions {
++        is_like_wasm: true,
++        binary_format: BinaryFormat::Wasm,
++        os: Os::Linux,
++        env: Env::Musl,
++        vendor: "submilli".into(),
++        families: cvs!["unix"],
++        exe_suffix: "".into(),
++        dll_prefix: "lib".into(),
++        dll_suffix: ".so".into(),
++        dynamic_linking: false,
++        eh_frame_header: false,
++        emit_debug_gdb_scripts: false,
++        generate_arange_section: false,
++        max_atomic_width: Some(64),
++        panic_strategy: PanicStrategy::Abort,
++        relocation_model: RelocModel::Static,
++        singlethread: false,
++        has_thread_local: false,
++        linker: Some("wasm64-submilli-linux-musl-rust-linker".into()),
++        linker_flavor: LinkerFlavor::WasmLld(Cc::Yes),
++        link_self_contained: LinkSelfContainedDefault::False,
++        crt_static_default: true,
++        crt_static_respected: true,
++        crt_static_allows_dylibs: false,
++        main_needs_argc_argv: true,
++        entry_name: "__main_argc_argv".into(),
++        features: "+bulk-memory,+mutable-globals,+sign-ext,+nontrapping-fptoint,+reference-types,+tail-call".into(),
++        llvm_args: cvs!["-wasm-use-legacy-eh=false"],
++        ..Default::default()
++    };
++
++    Target {
++        llvm_target: "wasm64-unknown-unknown".into(),
++        metadata: TargetMetadata {
++            description: Some("64-bit WebAssembly Linux/musl (Submilli WasmOS)".into()),
++            tier: Some(3),
++            host_tools: Some(false),
++            std: Some(true),
++        },
++        pointer_width: 64,
++        data_layout: "e-m:e-p:64:64-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20".into(),
++        arch: Arch::Wasm64,
++        options,
++    }
++}
+diff --git a/library/Cargo.toml b/library/Cargo.toml
+index e30e6240..206b1edb 100644
+--- a/library/Cargo.toml
++++ b/library/Cargo.toml
+@@ -59,3 +59,4 @@ rustflags = ["-Cpanic=abort"]
+ rustc-std-workspace-core = { path = 'rustc-std-workspace-core' }
+ rustc-std-workspace-alloc = { path = 'rustc-std-workspace-alloc' }
+ rustc-std-workspace-std = { path = 'rustc-std-workspace-std' }
++libc = { path = 'wasmos-libc' }
+diff --git a/library/compiler-builtins/compiler-builtins/src/float/cmp.rs b/library/compiler-builtins/compiler-builtins/src/float/cmp.rs
+index 8ab39c2b..601d1644 100644
+--- a/library/compiler-builtins/compiler-builtins/src/float/cmp.rs
++++ b/library/compiler-builtins/compiler-builtins/src/float/cmp.rs
+@@ -7,7 +7,7 @@
+ // Taken from LLVM config:
+ // https://github.com/llvm/llvm-project/blob/0cf3c437c18ed27d9663d87804a9a15ff6874af2/compiler-rt/lib/builtins/fp_compare_impl.inc#L11-L27
+ cfg_if! {
+-    if #[cfg(any(target_arch = "aarch64", target_arch = "arm64ec"))] {
++    if #[cfg(any(target_arch = "aarch64", target_arch = "arm64ec", target_arch = "wasm64"))] {
+         // Aarch64 uses `int` rather than a pointer-sized value.
+         pub type CmpResult = i32;
+     } else if #[cfg(target_arch = "avr")] {
+diff --git a/library/panic_unwind/src/lib.rs b/library/panic_unwind/src/lib.rs
+index 1be19913..03469628 100644
+--- a/library/panic_unwind/src/lib.rs
++++ b/library/panic_unwind/src/lib.rs
+@@ -51,7 +51,7 @@
+         target_os = "psp",
+         target_os = "xous",
+         target_os = "solid_asp3",
+-        all(target_family = "unix", not(any(target_os = "espidf", target_os = "nuttx"))),
++        all(target_family = "unix", not(any(target_os = "espidf", target_os = "nuttx", target_arch = "wasm64"))),
+         all(target_vendor = "fortanix", target_env = "sgx"),
+         target_family = "wasm",
+     ) => {
+diff --git a/library/std/src/os/linux/raw.rs b/library/std/src/os/linux/raw.rs
+index 6483f086..20c632fe 100644
+--- a/library/std/src/os/linux/raw.rs
++++ b/library/std/src/os/linux/raw.rs
+@@ -238,7 +238,8 @@ pub struct stat {
+     target_arch = "s390x",
+     target_arch = "sparc64",
+     target_arch = "riscv64",
+-    target_arch = "riscv32"
++    target_arch = "riscv32",
++    target_arch = "wasm64"
+ ))]
+ mod arch {
+     #[stable(feature = "raw_ext", since = "1.1.0")]
+diff --git a/library/std/src/sys/personality/mod.rs b/library/std/src/sys/personality/mod.rs
+index eabef922..277cee3e 100644
+--- a/library/std/src/sys/personality/mod.rs
++++ b/library/std/src/sys/personality/mod.rs
+@@ -17,7 +17,7 @@
+     target_os = "emscripten" => {
+         mod emcc;
+     }
+-    any(target_env = "msvc", target_family = "wasm", target_os = "motor") => {
++    any(target_env = "msvc", target_family = "wasm", target_arch = "wasm64", target_os = "motor") => {
+         // This is required by the compiler to exist (e.g., it's a lang item),
+         // but it's never actually called by the compiler because
+         // __CxxFrameHandler3 (msvc) / __gxx_wasm_personality_v0 (wasm) is the
+diff --git a/library/stdarch/crates/core_arch/src/mod.rs b/library/stdarch/crates/core_arch/src/mod.rs
+index 3577175a..9f2fe7d8 100644
+--- a/library/stdarch/crates/core_arch/src/mod.rs
++++ b/library/stdarch/crates/core_arch/src/mod.rs
+@@ -212,9 +212,9 @@ pub mod wasm32 {
+     /// See the [module documentation](../index.html) for more details.
+     #[cfg(any(target_arch = "wasm64", doc))]
+     #[doc(cfg(target_arch = "wasm64"))]
+-    #[unstable(feature = "simd_wasm64", issue = "90599")]
++    #[stable(feature = "simd_wasm64", since = "1.94.1")]
+     pub mod wasm64 {
+-        #[unstable(feature = "simd_wasm64", issue = "90599")]
++        #[stable(feature = "simd_wasm64", since = "1.94.1")]
+         pub use crate::core_arch::wasm32::*;
+     }
+ 
+@@ -344,8 +344,8 @@ pub mod s390x {
+ #[doc(cfg(any(target_arch = "riscv64")))]
+ mod riscv64;
+ 
+-#[cfg(any(target_family = "wasm", doc))]
+-#[doc(cfg(target_family = "wasm"))]
++#[cfg(any(target_family = "wasm", target_arch = "wasm64", doc))]
++#[doc(cfg(any(target_family = "wasm", target_arch = "wasm64")))]
+ mod wasm32;
+ 
+ #[cfg(any(target_arch = "mips", target_arch = "mips64", doc))]
+diff --git a/library/unwind/src/lib.rs b/library/unwind/src/lib.rs
+index cff2aa7b..7771aa1b 100644
+--- a/library/unwind/src/lib.rs
++++ b/library/unwind/src/lib.rs
+@@ -25,6 +25,7 @@
+         target_os = "none",
+         target_os = "espidf",
+         target_os = "nuttx",
++        target_arch = "wasm64",
+     ) => {
+         // These "unix" family members do not have unwinder.
+     }
+@@ -57,7 +58,7 @@
+     }
+ }
+ 
+-#[cfg(target_env = "musl")]
++#[cfg(all(target_env = "musl", not(target_arch = "wasm64")))]
+ cfg_select! {
+     all(feature = "llvm-libunwind", feature = "system-llvm-libunwind") => {
+         compile_error!("`llvm-libunwind` and `system-llvm-libunwind` cannot be enabled at the same time");
+diff --git a/src/bootstrap/src/core/config/target_selection.rs b/src/bootstrap/src/core/config/target_selection.rs
+index 47f6d6f3..c23b9f6a 100644
+--- a/src/bootstrap/src/core/config/target_selection.rs
++++ b/src/bootstrap/src/core/config/target_selection.rs
+@@ -97,7 +97,7 @@ pub fn is_cygwin(&self) -> bool {
+     }
+ 
+     pub fn needs_crt_begin_end(&self) -> bool {
+-        self.contains("musl") && !self.contains("unikraft")
++        self.contains("musl") && !self.contains("unikraft") && !self.contains("submilli")
+     }
+ 
+     /// Path to the file defining the custom target, if any.
