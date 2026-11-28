@@ -422,6 +422,12 @@ def main() -> None:
     common.run(["make", f"-j{args.jobs}", f"LIBCC={builtins_a}"], cwd=musl_build, env=env)
     common.run(["make", "install", f"LIBCC={builtins_a}"], cwd=musl_build, env=env)
 
+    # Replace musl's absolute host-path symlink with a portable relative symlink
+    ld_musl = sysroot / "lib/ld-musl-wasm64.so.1"
+    if ld_musl.is_symlink() or ld_musl.exists():
+        ld_musl.unlink()
+    os.symlink("libc.so", ld_musl)
+
     # Stage sysroot/ + metadata
     shutil.copytree(sysroot, stage / "sysroot", symlinks=True)
     meta = {

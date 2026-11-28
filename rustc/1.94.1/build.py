@@ -23,6 +23,16 @@ import common  # noqa: E402
 TRIPLE = common.TRIPLE
 
 
+def normalize_patch_lf(patch_file: pathlib.Path, work: pathlib.Path) -> pathlib.Path:
+    """Return a pure-LF copy of `patch_file` so `git apply` works cleanly on Windows."""
+    out_dir = work / "lf-patches"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out = out_dir / patch_file.name
+    raw = patch_file.read_bytes().replace(b"\r\n", b"\n")
+    out.write_bytes(raw)
+    return out
+
+
 def fetch_and_patch_libc(
     libc_ver: str, work: pathlib.Path, dst: pathlib.Path, patch_file: pathlib.Path
 ) -> None:
@@ -40,10 +50,63 @@ def fetch_and_patch_libc(
         tf.extractall(tmp_dir)
     tmp_archive.unlink(missing_ok=True)
     extracted = tmp_dir / f"libc-{libc_ver}"
+    lf_patch = normalize_patch_lf(patch_file, work)
     # Run `git apply` outside the rust-src git tree so relative paths resolve cleanly.
-    common.run(["git", "apply", "--whitespace=nowarn", str(patch_file)], cwd=extracted)
+    common.run(["git", "apply", "--whitespace=nowarn", str(lf_patch)], cwd=extracted)
     shutil.move(str(extracted), str(dst))
     shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def bundle_official_cargo(
+    upstream_version: str,
+    host_triple: str,
+    work: pathlib.Path,
+    pkg_stage: pathlib.Path,
+) -> pathlib.Path:
+    """Download, SHA-256 verify, and install matching official `cargo` into `pkg_stage`."""
+    base_url = f"https://static.rust-lang.org/dist/cargo-{upstream_version}-{host_triple}.tar.xz"
+    sha_url = f"{base_url}.sha256"
+    cargo_dir = work / f"cargo-dist-{host_triple}"
+    if cargo_dir.exists():
+        shutil.rmtree(cargo_dir)
+    cargo_dir.mkdir(parents=True, exist_ok=True)
+
+    print(f"Downloading {sha_url}", flush=True)
+    with urllib.request.urlopen(sha_url, timeout=60) as resp:
+        expected_sha = resp.read().decode("utf-8").strip().split()[0].lower()
+
+    archive = cargo_dir / f"cargo-{upstream_version}-{host_triple}.tar.xz"
+    print(f"Downloading {base_url}", flush=True)
+    urllib.request.urlretrieve(base_url, archive)
+    actual_sha = common.sha256_file(archive)
+    if actual_sha != expected_sha:
+        raise SystemExit(
+            f"SHA-256 mismatch for {archive.name}: expected {expected_sha}, got {actual_sha}"
+        )
+
+    with tarfile.open(archive, "r:xz") as tf:
+        tf.extractall(cargo_dir)
+
+    component_root = cargo_dir / f"cargo-{upstream_version}-{host_triple}" / "cargo"
+    sfx = common.exe_suffix()
+    src_cargo = component_root / "bin" / f"cargo{sfx}"
+    if not src_cargo.is_file():
+        raise SystemExit(f"Expected cargo binary not found at {src_cargo}")
+
+    dst_bin = pkg_stage / "bin"
+    dst_bin.mkdir(parents=True, exist_ok=True)
+    dst_cargo = dst_bin / f"cargo{sfx}"
+    shutil.copy2(src_cargo, dst_cargo)
+    if not common.is_windows():
+        dst_cargo.chmod(0o755)
+
+    src_libexec = component_root / "libexec"
+    if src_libexec.is_dir():
+        shutil.copytree(src_libexec, pkg_stage / "libexec", dirs_exist_ok=True)
+
+    shutil.rmtree(cargo_dir, ignore_errors=True)
+    print(f"Bundled official cargo {upstream_version} -> {dst_cargo}", flush=True)
+    return dst_cargo
 
 
 def toml_path(p: pathlib.Path) -> str:
@@ -133,8 +196,12 @@ def main() -> None:
     rust_src = work / "rust-src"
     common.git_clone_tag(str(cfg["upstream_repo"]), str(cfg["upstream_tag"]), rust_src)
     common.run(["git", "submodule", "update", "--init", "--depth", "1", "library/backtrace"], cwd=rust_src)
-    common.apply_patch_idempotent(rust_src, TOOL_DIR / f"rust-{cfg['upstream_version']}-submilli.patch")
-    common.apply_patch_idempotent(rust_src / "library/backtrace", TOOL_DIR / "backtrace-wasm64.patch")
+    common.apply_patch_idempotent(
+        rust_src, normalize_patch_lf(TOOL_DIR / f"rust-{cfg['upstream_version']}-submilli.patch", work)
+    )
+    common.apply_patch_idempotent(
+        rust_src / "library/backtrace", normalize_patch_lf(TOOL_DIR / "backtrace-wasm64.patch", work)
+    )
     fetch_and_patch_libc(
         str(cfg["libc_version"]),
         work,
@@ -173,6 +240,7 @@ debug = false
 optimize = true
 codegen-units = 16
 lld = false
+llvm-tools = false
 deny-warnings = false
 
 [target.{host_triple}]
@@ -227,11 +295,51 @@ crt-static = true
         raise SystemExit(f"Smoke test binary is not Wasm (magic={magic!r})")
     print(f"Smoke test OK -> {smoke_out} ({smoke_out.stat().st_size} bytes, valid wasm64)", flush=True)
 
-    # Package stage1 sysroot cleanly (plus wasm64-libc patch dir for downstream crates)
+    # Package stage1 sysroot cleanly (plus official matching cargo & patched libc source)
     pkg_stage = work / f"stage-{hid}"
     if pkg_stage.exists():
         shutil.rmtree(pkg_stage)
     shutil.copytree(stage1, pkg_stage, symlinks=True)
+
+    bundled_cargo = bundle_official_cargo(
+        str(cfg["upstream_version"]),
+        host_triple,
+        work,
+        pkg_stage,
+    )
+
+    # Smoke-test `cargo build --release --target wasm64-submilli-linux-musl` with bundled cargo + rustc
+    cargo_smoke = work / "cargo-smoke"
+    if cargo_smoke.exists():
+        shutil.rmtree(cargo_smoke)
+    (cargo_smoke / "src").mkdir(parents=True, exist_ok=True)
+    (cargo_smoke / "Cargo.toml").write_text(
+        '[package]\nname = "cargo-smoke"\nversion = "0.1.0"\nedition = "2021"\n',
+        encoding="utf-8",
+    )
+    (cargo_smoke / "src/main.rs").write_text(
+        'fn main() { println!("hello from cargo +wasmos"); }\n',
+        encoding="utf-8",
+    )
+    cargo_env = env.copy()
+    cargo_env["RUSTC"] = str(pkg_stage / "bin" / f"rustc{sfx}")
+    cargo_env[f"CARGO_TARGET_{TRIPLE.upper().replace('-', '_')}_LINKER"] = str(linker_bin)
+    common.run(
+        [
+            str(bundled_cargo),
+            "build",
+            "--release",
+            "--target",
+            TRIPLE,
+            "--manifest-path",
+            str(cargo_smoke / "Cargo.toml"),
+        ],
+        env=cargo_env,
+    )
+    cargo_smoke_bin = cargo_smoke / "target" / TRIPLE / "release/cargo-smoke"
+    if cargo_smoke_bin.read_bytes()[:4] != b"\x00asm":
+        raise SystemExit(f"Cargo smoke test binary is not Wasm: {cargo_smoke_bin}")
+    print(f"Cargo smoke test OK -> {cargo_smoke_bin} ({cargo_smoke_bin.stat().st_size} bytes)", flush=True)
 
     # Also bundle patched libc-0.2.178 source under share/wasmos/libc for crates needing patch.crates-io.libc
     shutil.copytree(rust_src / "library/wasmos-libc", pkg_stage / "share/wasmos/libc", symlinks=True)

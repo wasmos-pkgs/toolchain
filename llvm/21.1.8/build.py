@@ -245,11 +245,18 @@ def main() -> None:
     (runtime_prefix / "llvm.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
 
     # 2. Assemble LLVM dev tarball (`llvm-dev-<tag>-<host>.tar.zst`) for rustc
-    for comp in ("llvm-config", "llvm-headers", "llvm-libraries", "cmake-exports", "FileCheck"):
-        common.run(
-            ["cmake", "--install", str(llvm_build), "--component", comp, "--prefix", str(dev_prefix)]
-        )
-    # Also ensure llvm-config binary is in dev_prefix/bin
+    # Note: `llvm-libraries` is a build/install meta-target (each lib has its own CMake component),
+    # so use `cmake --build --target install-*` which installs to CMAKE_INSTALL_PREFIX (`dev_prefix`).
+    common.run([
+        "cmake", "--build", str(llvm_build),
+        "-j", str(args.jobs),
+        "--target",
+        "install-llvm-config",
+        "install-llvm-headers",
+        "install-llvm-libraries",
+        "install-cmake-exports",
+    ])
+    # Ensure llvm-config and FileCheck binaries are in dev_prefix/bin
     dev_bin = dev_prefix / "bin"
     dev_bin.mkdir(parents=True, exist_ok=True)
     for util in (f"llvm-config{sfx}", f"FileCheck{sfx}"):
@@ -257,6 +264,22 @@ def main() -> None:
         dst_u = dev_bin / util
         if src_u.is_file() and not dst_u.is_file():
             shutil.copy2(src_u, dst_u)
+
+    # Verify llvm-dev actually contains the static LLVM libraries rustc links against
+    llvm_config_bin = dev_bin / f"llvm-config{sfx}"
+    if not llvm_config_bin.is_file():
+        raise SystemExit(f"Missing llvm-config at {llvm_config_bin}")
+    import subprocess
+    libfiles = subprocess.check_output(
+        [str(llvm_config_bin), "--libfiles"], text=True
+    ).split()
+    missing_libs = [lf for lf in libfiles if not pathlib.Path(lf).is_file()]
+    if len(libfiles) < 20 or missing_libs:
+        raise SystemExit(
+            f"llvm-dev verification failed: {len(libfiles)} libfiles reported, "
+            f"{len(missing_libs)} missing (first 5: {missing_libs[:5]})"
+        )
+    print(f"Verified llvm-dev: {len(libfiles)} LLVM static libraries present", flush=True)
     (dev_prefix / "llvm-dev.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
 
     dist = args.dist_dir.resolve()
