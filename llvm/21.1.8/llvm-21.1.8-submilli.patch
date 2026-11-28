@@ -47,23 +47,27 @@ index c1a68f464..d1ecfc483 100644
  template <typename Target>
  class LLVM_LIBRARY_VISIBILITY EmscriptenTargetInfo
 diff --git a/clang/lib/Basic/Targets/WebAssembly.cpp b/clang/lib/Basic/Targets/WebAssembly.cpp
-index af25d25a3..96c88d1bf 100644
+index af25d25a3..78fe0bf8c 100644
 --- a/clang/lib/Basic/Targets/WebAssembly.cpp
 +++ b/clang/lib/Basic/Targets/WebAssembly.cpp
-@@ -202,6 +202,12 @@ bool WebAssemblyTargetInfo::initFeatureMap(
+@@ -196,8 +196,15 @@ bool WebAssemblyTargetInfo::initFeatureMap(
+     Features["wide-arithmetic"] = true;
+     setSIMDLevel(Features, RelaxedSIMD, true);
+   };
+-  if (CPU == "generic") {
++  if (CPU == "generic" || (CPU.empty() && getTriple().isOSLinux())) {
+     addGenericFeatures();
++    if (getTriple().isOSLinux()) {
++      Features["atomics"] = true;
++      Features["exception-handling"] = true;
++      Features["extended-const"] = true;
++      Features["tail-call"] = true;
++      setSIMDLevel(Features, SIMD128, true);
++    }
+   } else if (CPU == "lime1") {
      addLime1Features();
    } else if (CPU == "bleeding-edge") {
-     addBleedingEdgeFeatures();
-+  } else if (CPU.empty() && getTriple().isOSLinux()) {
-+    addGenericFeatures();
-+    Features["exception-handling"] = true;
-+    Features["extended-const"] = true;
-+    Features["tail-call"] = true;
-+    setSIMDLevel(Features, SIMD128, true);
-   }
- 
-   return TargetInfo::initFeatureMap(Features, Diags, CPU, FeaturesVec);
-@@ -375,6 +381,8 @@ WebAssemblyTargetInfo::getTargetBuiltins() const {
+@@ -375,6 +382,8 @@ WebAssemblyTargetInfo::getTargetBuiltins() const {
  void WebAssemblyTargetInfo::adjust(DiagnosticsEngine &Diags, LangOptions &Opts,
                                     const TargetInfo *Aux) {
    TargetInfo::adjust(Diags, Opts, Aux);
@@ -123,22 +127,32 @@ index 55748c0bc..914637847 100644
                                                               Args);
        else if ((Target.getVendor() == llvm::Triple::MipsTechnologies) &&
 diff --git a/clang/lib/Driver/ToolChains/Clang.cpp b/clang/lib/Driver/ToolChains/Clang.cpp
-index 626133223..a1f784fe5 100644
+index 626133223..637c273f8 100644
 --- a/clang/lib/Driver/ToolChains/Clang.cpp
 +++ b/clang/lib/Driver/ToolChains/Clang.cpp
-@@ -2279,8 +2279,10 @@ void Clang::AddLanaiTargetArgs(const ArgList &Args,
+@@ -2279,10 +2279,20 @@ void Clang::AddLanaiTargetArgs(const ArgList &Args,
  
  void Clang::AddWebAssemblyTargetArgs(const ArgList &Args,
                                       ArgStringList &CmdArgs) const {
 -  // Default to "hidden" visibility.
 -  if (!Args.hasArg(options::OPT_fvisibility_EQ,
++  const llvm::Triple &Triple = getToolChain().getEffectiveTriple();
 +  // Default to "hidden" visibility except on Linux targets where ELF-compatible
 +  // default visibility is expected by musl and shared libraries.
-+  if (!getToolChain().getTriple().isOSLinux() &&
++  if (!Triple.isOSLinux() &&
 +      !Args.hasArg(options::OPT_fvisibility_EQ,
                     options::OPT_fvisibility_ms_compat))
      CmdArgs.push_back("-fvisibility=hidden");
++
++  // ABI v2 has no red zone on Linux: signal delivery and loop-header polls can
++  // write below __stack_pointer at arbitrary loop headers, including in leaf
++  // functions.
++  if (!Args.hasFlag(options::OPT_mred_zone, options::OPT_mno_red_zone,
++                    !Triple.isOSLinux()))
++    CmdArgs.push_back("-disable-red-zone");
  }
+ 
+ void Clang::AddVETargetArgs(const ArgList &Args, ArgStringList &CmdArgs) const {
 diff --git a/clang/lib/Driver/ToolChains/WebAssembly.cpp b/clang/lib/Driver/ToolChains/WebAssembly.cpp
 index 5054868b5..a94839113 100644
 --- a/clang/lib/Driver/ToolChains/WebAssembly.cpp
@@ -386,7 +400,7 @@ index 9d903e0c7..38d271acf 100644
  
    // linker-generated symbols
 diff --git a/lld/wasm/Driver.cpp b/lld/wasm/Driver.cpp
-index 1c5d21c06..4161fee04 100644
+index 1c5d21c06..0791a12cb 100644
 --- a/lld/wasm/Driver.cpp
 +++ b/lld/wasm/Driver.cpp
 @@ -64,6 +64,7 @@ void Ctx::reset() {
@@ -463,9 +477,15 @@ index 1c5d21c06..4161fee04 100644
    ctx.isPic = ctx.arg.pie || ctx.arg.shared;
  
    if (ctx.isPic) {
-@@ -722,15 +736,16 @@ static void setConfigs() {
+@@ -721,16 +735,22 @@ static void setConfigs() {
+       error("-shared/-pie is incompatible with --export-table");
      ctx.arg.importTable = true;
    } else {
++    // On submilli, place the main stack first in a static image (directly
++    // above page 0; see Writer::layoutMemory) so stack overflow faults on
++    // page 0 instead of overwriting static data.
++    if (ctx.arg.submilli && !ctx.arg.relocatable)
++      ctx.arg.stackFirst = true;
      // Default table base.  Defaults to 1, reserving 0 for the NULL function
 -    // pointer.
 +    // pointer (or 2 on submilli, reserving 1 for SIG_IGN).
@@ -484,7 +504,7 @@ index 1c5d21c06..4161fee04 100644
    }
  
    if (ctx.arg.relocatable) {
-@@ -752,6 +767,29 @@ static void setConfigs() {
+@@ -752,6 +772,29 @@ static void setConfigs() {
      }
    }
  
@@ -514,7 +534,7 @@ index 1c5d21c06..4161fee04 100644
    // If neither export-memory nor import-memory is specified, default to
    // exporting memory under its default name.
    if (!ctx.arg.memoryExport.has_value() && !ctx.arg.memoryImport.has_value()) {
-@@ -962,13 +1000,23 @@ static void createSyntheticSymbols() {
+@@ -962,13 +1005,23 @@ static void createSyntheticSymbols() {
      ctx.sym.tableBase = createUndefinedGlobal("__table_base", globalType);
      ctx.sym.memoryBase->markLive();
      ctx.sym.tableBase->markLive();
@@ -539,7 +559,7 @@ index 1c5d21c06..4161fee04 100644
      ctx.sym.tlsBase = createGlobalVariable("__tls_base", true);
      ctx.sym.tlsSize = createGlobalVariable("__tls_size", false);
      ctx.sym.tlsAlign = createGlobalVariable("__tls_align", false);
-@@ -994,8 +1042,38 @@ static void createOptionalSymbols() {
+@@ -994,8 +1047,38 @@ static void createOptionalSymbols() {
      ctx.sym.globalBase = symtab->addOptionalDataSymbol("__global_base");
      ctx.sym.heapBase = symtab->addOptionalDataSymbol("__heap_base");
      ctx.sym.heapEnd = symtab->addOptionalDataSymbol("__heap_end");
@@ -580,7 +600,7 @@ index 1c5d21c06..4161fee04 100644
    }
  
    ctx.sym.firstPageEnd = symtab->addOptionalDataSymbol("__wasm_first_page_end");
-@@ -1011,7 +1089,7 @@ static void createOptionalSymbols() {
+@@ -1011,7 +1094,7 @@ static void createOptionalSymbols() {
    //
    // __tls_size and __tls_align are not needed in this case since they are only
    // needed for __wasm_init_tls (which we do not create in this case).
@@ -589,7 +609,7 @@ index 1c5d21c06..4161fee04 100644
      ctx.sym.tlsBase = createOptionalGlobal("__tls_base", false);
  }
  
-@@ -1254,7 +1332,11 @@ static void splitSections() {
+@@ -1254,7 +1337,11 @@ static void splitSections() {
  
  static bool isKnownZFlag(StringRef s) {
    // For now, we only support a very limited set of -z flags
@@ -792,7 +812,7 @@ index 068fbed11..bcaff86b6 100644
  };
  
 diff --git a/lld/wasm/Writer.cpp b/lld/wasm/Writer.cpp
-index b704677d3..6e7050419 100644
+index b704677d3..573cf530d 100644
 --- a/lld/wasm/Writer.cpp
 +++ b/lld/wasm/Writer.cpp
 @@ -142,7 +142,8 @@ void Writer::calculateCustomSections() {
@@ -805,7 +825,16 @@ index b704677d3..6e7050419 100644
          continue;
        // These custom sections are generated by `clang -fembed-bitcode`.
        // These are used by the rust toolchain to ship LTO data along with
-@@ -395,7 +396,7 @@ void Writer::layoutMemory() {
+@@ -355,6 +356,8 @@ void Writer::layoutMemory() {
+   };
+ 
+   if (ctx.arg.stackFirst) {
++    if (ctx.arg.submilli && !ctx.arg.relocatable && !ctx.isPic)
++      memoryPtr = ctx.arg.pageSize;
+     placeStack();
+     if (ctx.arg.globalBase) {
+       if (ctx.arg.globalBase < memoryPtr) {
+@@ -395,7 +398,7 @@ void Writer::layoutMemory() {
          auto *tlsAlign = cast<DefinedGlobal>(ctx.sym.tlsAlign);
          setGlobalPtr(tlsAlign, int64_t{1} << seg->alignment);
        }
@@ -814,7 +843,7 @@ index b704677d3..6e7050419 100644
          auto *tlsBase = cast<DefinedGlobal>(ctx.sym.tlsBase);
          setGlobalPtr(tlsBase, memoryPtr);
        }
-@@ -405,7 +406,7 @@ void Writer::layoutMemory() {
+@@ -405,7 +408,7 @@ void Writer::layoutMemory() {
    }
  
    // Make space for the memory initialization flag
@@ -823,7 +852,7 @@ index b704677d3..6e7050419 100644
      memoryPtr = alignTo(memoryPtr, 4);
      ctx.sym.initMemoryFlag = symtab->addSyntheticDataSymbol(
          "__wasm_init_memory_flag", WASM_SYMBOL_VISIBILITY_HIDDEN);
-@@ -557,6 +558,7 @@ void Writer::addSections() {
+@@ -557,6 +560,7 @@ void Writer::addSections() {
    addSection(out.nameSec);
    addSection(out.producersSec);
    addSection(out.targetFeaturesSec);
@@ -831,33 +860,52 @@ index b704677d3..6e7050419 100644
    addSection(out.buildIdSec);
  }
  
-@@ -580,6 +582,10 @@ void Writer::populateTargetFeatures() {
+@@ -580,6 +584,11 @@ void Writer::populateTargetFeatures() {
      // TODO (https://github.com/llvm/llvm-project/issues/51681)
      allowed.insert("mutable-globals");
    }
 +  if (ctx.arg.submilli) {
++    allowed.insert("atomics");
 +    allowed.insert("mutable-globals");
 +    allowed.insert("bulk-memory");
 +  }
  
    if (ctx.arg.extraFeatures.has_value()) {
      auto &extraFeatures = *ctx.arg.extraFeatures;
-@@ -640,10 +646,10 @@ void Writer::populateTargetFeatures() {
+@@ -639,6 +648,18 @@ void Writer::populateTargetFeatures() {
+               "' feature must be used in order to use shared memory");
    }
  
++  if (ctx.arg.submilli) {
++    if (disallowed.count("shared-mem"))
++      error("--submilli is disallowed by " + disallowed["shared-mem"] +
++            " because its atomics or thread-local storage were stripped "
++            "(recompile with 'atomics' and 'bulk-memory' features).");
++
++    for (auto feature : {"atomics", "bulk-memory"})
++      if (!allowed.count(feature))
++        error(StringRef("'") + feature +
++              "' feature must be used when linking for submilli");
++  }
++
    if (tlsUsed) {
--    for (auto feature : {"atomics", "bulk-memory"})
--      if (!allowed.count(feature))
--        error(StringRef("'") + feature +
--              "' feature must be used in order to use thread-local storage");
-+    if (!ctx.arg.submilli && !allowed.count("atomics"))
-+      error("'atomics' feature must be used in order to use thread-local storage");
-+    if (!allowed.count("bulk-memory"))
-+      error("'bulk-memory' feature must be used in order to use thread-local storage");
+     for (auto feature : {"atomics", "bulk-memory"})
+       if (!allowed.count(feature))
+@@ -668,6 +689,13 @@ void Writer::populateTargetFeatures() {
+               fileName + " is disallowed by " + disallowed[feature.Name] +
+               ". Use --no-check-features to suppress.");
+     }
++    if (ctx.arg.submilli &&
++        !file->getWasmObj()->getTargetFeatures().empty() &&
++        !objectFeatures.count("atomics"))
++      error("object " + fileName +
++            " was compiled without 'atomics' (ABI v1 or -mno-atomics); "
++            "recompile with 'atomics' enabled. Use --no-check-features to "
++            "suppress.");
    }
  
-   // Validate that used features are allowed in output
-@@ -975,6 +981,9 @@ void Writer::assignIndexes() {
+ done:
+@@ -975,6 +1003,9 @@ void Writer::assignIndexes() {
        out.globalSec->addGlobal(global);
    }
  
@@ -867,7 +915,7 @@ index b704677d3..6e7050419 100644
    for (ObjFile *file : ctx.objectFiles) {
      LLVM_DEBUG(dbgs() << "Tags: " << file->getName() << "\n");
      for (InputTag *tag : file->tags)
-@@ -1015,7 +1024,7 @@ static StringRef getOutputDataSegmentName(const InputChunk &seg) {
+@@ -1015,7 +1046,7 @@ static StringRef getOutputDataSegmentName(const InputChunk &seg) {
  OutputSegment *Writer::createOutputSegment(StringRef name) {
    LLVM_DEBUG(dbgs() << "new segment: " << name << "\n");
    OutputSegment *s = make<OutputSegment>(name);
@@ -876,7 +924,7 @@ index b704677d3..6e7050419 100644
      s->initFlags = WASM_DATA_SEGMENT_IS_PASSIVE;
    if (!ctx.arg.relocatable && name.starts_with(".bss"))
      s->isBss = true;
-@@ -1074,7 +1083,7 @@ void Writer::combineOutputSegments() {
+@@ -1074,7 +1105,7 @@ void Writer::combineOutputSegments() {
    // This restriction does not apply when the extended const extension is
    // available: https://github.com/WebAssembly/extended-const
    assert(!ctx.arg.extendedConst);
@@ -885,7 +933,7 @@ index b704677d3..6e7050419 100644
    if (segments.size() <= 1)
      return;
    OutputSegment *combined = make<OutputSegment>(".data");
-@@ -1149,20 +1158,26 @@ void Writer::createSyntheticInitFunctions() {
+@@ -1149,20 +1180,26 @@ void Writer::createSyntheticInitFunctions() {
          "__wasm_init_memory", WASM_SYMBOL_VISIBILITY_HIDDEN,
          make<SyntheticFunction>(nullSignature, "__wasm_init_memory"));
      ctx.sym.initMemory->markLive();
@@ -916,7 +964,7 @@ index b704677d3..6e7050419 100644
        // TLS relocations depend on  the __tls_base symbols
        ctx.sym.tlsBase->markLive();
      }
-@@ -1205,7 +1220,7 @@ void Writer::createInitMemoryFunction() {
+@@ -1205,7 +1242,7 @@ void Writer::createInitMemoryFunction() {
    assert(ctx.sym.initMemory);
    assert(hasPassiveInitializedSegments());
    uint64_t flagAddress;
@@ -925,7 +973,7 @@ index b704677d3..6e7050419 100644
      assert(ctx.sym.initMemoryFlag);
      flagAddress = ctx.sym.initMemoryFlag->getVA();
    }
-@@ -1314,6 +1329,36 @@ void Writer::createInitMemoryFunction() {
+@@ -1314,6 +1351,36 @@ void Writer::createInitMemoryFunction() {
  
        // Initialize passive data segments
        writeU8(os, WASM_OPCODE_END, "end $init");
@@ -962,7 +1010,7 @@ index b704677d3..6e7050419 100644
      } else {
        writeUleb128(os, 0, "num local decls");
      }
-@@ -1336,7 +1381,7 @@ void Writer::createInitMemoryFunction() {
+@@ -1336,7 +1403,7 @@ void Writer::createInitMemoryFunction() {
          // When we initialize the TLS segment we also set the `__tls_base`
          // global.  This allows the runtime to use this static copy of the
          // TLS data for the first/main thread.
@@ -971,7 +1019,7 @@ index b704677d3..6e7050419 100644
            if (ctx.isPic) {
              // Cache the result of the addionion in local 0
              writeU8(os, WASM_OPCODE_LOCAL_TEE, "local.tee");
-@@ -1402,13 +1447,25 @@ void Writer::createInitMemoryFunction() {
+@@ -1402,13 +1469,25 @@ void Writer::createInitMemoryFunction() {
  
        // Unconditionally drop passive data segments
        writeU8(os, WASM_OPCODE_END, "end $drop");
@@ -998,7 +1046,7 @@ index b704677d3..6e7050419 100644
            continue;
          // data.drop instruction
          writeU8(os, WASM_OPCODE_MISC_PREFIX, "bulk-memory prefix");
-@@ -1461,7 +1518,7 @@ void Writer::createApplyDataRelocationsFunction() {
+@@ -1461,7 +1540,7 @@ void Writer::createApplyDataRelocationsFunction() {
      writeUleb128(os, 0, "num locals");
      bool generated = false;
      for (const OutputSegment *seg : segments)
@@ -1007,7 +1055,7 @@ index b704677d3..6e7050419 100644
          for (const InputChunk *inSeg : seg->inputSegments)
            generated |= inSeg->generateRelocationCode(os);
  
-@@ -1695,6 +1752,7 @@ void Writer::createSyntheticSections() {
+@@ -1695,6 +1774,7 @@ void Writer::createSyntheticSections() {
    out.elemSec = make<ElemSection>();
    out.producersSec = make<ProducersSection>();
    out.targetFeaturesSec = make<TargetFeaturesSection>();
@@ -1015,7 +1063,7 @@ index b704677d3..6e7050419 100644
    out.buildIdSec = make<BuildIdSection>();
  }
  
-@@ -1750,7 +1808,7 @@ void Writer::run() {
+@@ -1750,7 +1830,7 @@ void Writer::run() {
    // `__memory_base` import.  Unless we support the extended const expression we
    // can't do addition inside the constant expression, so we much combine the
    // segments into a single one that can live at `__memory_base`.
@@ -1024,7 +1072,7 @@ index b704677d3..6e7050419 100644
      // In shared memory mode all data segments are passive and initialized
      // via __wasm_init_memory.
      log("-- combineOutputSegments");
-@@ -1797,7 +1855,7 @@ void Writer::run() {
+@@ -1797,7 +1877,7 @@ void Writer::run() {
      // If the input contains a call to `__wasm_call_ctors`, either in one of
      // the input objects or an explicit export from the command-line, we
      // assume ctors and dtors are taken care of already.
@@ -1047,31 +1095,48 @@ index 657f42303..e16282529 100644
    };
    enum OSType {
      UnknownOS,
-diff --git a/llvm/lib/Target/WebAssembly/WebAssemblyTargetMachine.cpp b/llvm/lib/Target/WebAssembly/WebAssemblyTargetMachine.cpp
-index 6827ee652..36932530a 100644
---- a/llvm/lib/Target/WebAssembly/WebAssemblyTargetMachine.cpp
-+++ b/llvm/lib/Target/WebAssembly/WebAssemblyTargetMachine.cpp
-@@ -293,15 +293,18 @@ public:
+diff --git a/llvm/lib/Target/WebAssembly/WebAssemblyFrameLowering.cpp b/llvm/lib/Target/WebAssembly/WebAssemblyFrameLowering.cpp
+index 2f36e2606..391705ceb 100644
+--- a/llvm/lib/Target/WebAssembly/WebAssemblyFrameLowering.cpp
++++ b/llvm/lib/Target/WebAssembly/WebAssemblyFrameLowering.cpp
+@@ -171,8 +171,11 @@ bool WebAssemblyFrameLowering::needsSPWriteback(
+   // 1. We need SP not only for EH support but also because we actually use
+   // stack or we have a frame address taken.
+   // 2. We cannot use the red zone.
+-  bool CanUseRedZone = MFI.getStackSize() <= RedZoneSize && !MFI.hasCalls() &&
+-                       !MF.getFunction().hasFnAttribute(Attribute::NoRedZone);
++  const auto &ST = MF.getSubtarget<WebAssemblySubtarget>();
++  bool HasRedZone = !ST.getTargetTriple().isOSLinux() &&
++                    !MF.getFunction().hasFnAttribute(Attribute::NoRedZone);
++  bool CanUseRedZone =
++      HasRedZone && MFI.getStackSize() <= RedZoneSize && !MFI.hasCalls();
+   return needsSPForLocalFrame(MF) && !CanUseRedZone;
+ }
  
-     bool StrippedAtomics = false;
-     bool StrippedTLS = false;
-+    bool KeepUnsharedTLS = WasmTM->getTargetTriple().isOSLinux() &&
-+                           Features[WebAssembly::FeatureBulkMemory];
+diff --git a/llvm/lib/Target/WebAssembly/WebAssemblySubtarget.cpp b/llvm/lib/Target/WebAssembly/WebAssemblySubtarget.cpp
+index 40ea48ab3..104c420e0 100644
+--- a/llvm/lib/Target/WebAssembly/WebAssemblySubtarget.cpp
++++ b/llvm/lib/Target/WebAssembly/WebAssemblySubtarget.cpp
+@@ -33,7 +33,18 @@ WebAssemblySubtarget::initializeSubtargetDependencies(StringRef CPU,
+   if (CPU.empty())
+     CPU = "generic";
  
-     if (!Features[WebAssembly::FeatureAtomics]) {
-       StrippedAtomics = stripAtomics(M);
--      StrippedTLS = stripThreadLocals(M);
-+      if (!KeepUnsharedTLS)
-+        StrippedTLS = stripThreadLocals(M);
-     } else if (!Features[WebAssembly::FeatureBulkMemory]) {
-       StrippedTLS |= stripThreadLocals(M);
-     }
+-  ParseSubtargetFeatures(CPU, /*TuneCPU*/ CPU, FS);
++  std::string EffectiveFS(FS);
++  if (CPU == "generic" && TargetTriple.isOSLinux()) {
++    const char *LinuxDefaultFS =
++        "+atomics,+bulk-memory,+exception-handling,+extended-const,"
++        "+simd128,+tail-call";
++    if (EffectiveFS.empty())
++      EffectiveFS = LinuxDefaultFS;
++    else
++      EffectiveFS = std::string(LinuxDefaultFS) + "," + EffectiveFS;
++  }
++
++  ParseSubtargetFeatures(CPU, /*TuneCPU*/ CPU, EffectiveFS);
  
--    if (StrippedAtomics && !StrippedTLS)
-+    if (StrippedAtomics && !StrippedTLS && !KeepUnsharedTLS)
-       stripThreadLocals(M);
-     else if (StrippedTLS && !StrippedAtomics)
-       stripAtomics(M);
+   FeatureBitset Bits = getFeatureBits();
+ 
 diff --git a/llvm/lib/TargetParser/Triple.cpp b/llvm/lib/TargetParser/Triple.cpp
 index 0584c941d..371407139 100644
 --- a/llvm/lib/TargetParser/Triple.cpp
