@@ -90,6 +90,124 @@ fn ucmask() {
     check("ucmask", b"");
 }
 
+#[test]
+fn atomics() {
+    check("atomics", b"");
+}
+
+/// libc's lock primitives are built from Wasm atomic instructions.
+///
+/// Until M0-06 the target's `a_cas` was a plain load, compare and store, which is only correct
+/// while one thread runs at a time. Every function below is a lock primitive whose fast path
+/// is an `a_cas`, `a_swap` or `a_fetch_add`; each must contain an atomic (0xFE-prefixed)
+/// instruction. The compiler runtime's 16-byte routines must be linked in too, since Wasm
+/// atomics stop at 8 bytes and the program uses `_Atomic __int128`.
+#[test]
+fn lock_primitives_are_atomic() {
+    use std::collections::{HashMap, HashSet};
+    use wasmparser::{KnownCustom, Name, Parser, Payload, TypeRef};
+
+    // musl's own names: the public pthread_mutex_* and pthread_once are aliases of these.
+    const LOCKS: &[&str] = &[
+        "__lock",
+        "__unlock",
+        "__vm_lock",
+        "__vm_unlock",
+        "__pthread_mutex_lock",
+        "__pthread_mutex_trylock",
+        "__pthread_mutex_trylock_owner",
+        "__pthread_mutex_unlock",
+        "pthread_spin_trylock",
+        "pthread_spin_unlock",
+        "sem_trywait",
+        "sem_post",
+        "__pthread_once_full",
+    ];
+    const RUNTIME: &[&str] = &[
+        "__atomic_load_16",
+        "__atomic_store_16",
+        "__atomic_compare_exchange_16",
+        "__atomic_load",
+        "__atomic_compare_exchange",
+    ];
+
+    let wasm = compile("atomics");
+    let mut imported_funcs = 0_u32;
+    let mut next_defined = 0_u32;
+    let mut atomic_funcs = HashSet::new();
+    let mut names = HashMap::new();
+    for payload in Parser::new(0).parse_all(&wasm) {
+        match payload.expect("parse the program") {
+            Payload::ImportSection(reader) => {
+                for import in reader.into_imports() {
+                    if matches!(import.expect("import").ty, TypeRef::Func(_)) {
+                        imported_funcs += 1;
+                    }
+                }
+            }
+            Payload::CodeSectionEntry(body) => {
+                let func = imported_funcs + next_defined;
+                next_defined += 1;
+                let mut ops = body.get_operators_reader().expect("function body");
+                while !ops.eof() {
+                    // The atomic operators are the ones wasmparser names I32Atomic*,
+                    // I64Atomic*, MemoryAtomic* and AtomicFence.
+                    let op = format!("{:?}", ops.read().expect("operator"));
+                    if op.starts_with("I32Atomic")
+                        || op.starts_with("I64Atomic")
+                        || op.starts_with("MemoryAtomic")
+                        || op.starts_with("AtomicFence")
+                    {
+                        atomic_funcs.insert(func);
+                        break;
+                    }
+                }
+            }
+            Payload::CustomSection(reader) => {
+                if let KnownCustom::Name(reader) = reader.as_known() {
+                    for name in reader {
+                        if let Name::Function(map) = name.expect("name subsection") {
+                            for naming in map {
+                                let naming = naming.expect("function name");
+                                names.insert(naming.name.to_string(), naming.index);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(!names.is_empty(), "the program has no function names");
+    let defined = |name: &str| {
+        let index = *names
+            .get(name)
+            .unwrap_or_else(|| panic!("the program does not contain {name}"));
+        assert!(index >= imported_funcs, "{name} is imported, not defined");
+        index
+    };
+    let not_atomic: Vec<_> = LOCKS
+        .iter()
+        .filter(|name| !atomic_funcs.contains(&defined(name)))
+        .collect();
+    assert!(
+        not_atomic.is_empty(),
+        "lock primitives without an atomic instruction: {not_atomic:?}"
+    );
+    for name in RUNTIME {
+        defined(name);
+    }
+    // wasm-ld replaces a call whose signature differs from the definition's with a stub that
+    // traps. compiler-rt declares the generic routines' size as int, the compiler passes a
+    // size_t; build.py corrects atomic.c. (Every program also has a harmless stub for main,
+    // which __main_void declares with three parameters.)
+    let mismatched: Vec<_> = names
+        .keys()
+        .filter(|name| name.starts_with("signature_mismatch:__atomic"))
+        .collect();
+    assert!(mismatched.is_empty(), "calls through a signature mismatch: {mismatched:?}");
+}
+
 /// The calls to signal handlers are made by `__submilli_signal_poll` and by no other function.
 ///
 /// postlink leaves the poll out of fork analysis, by its export name (docs/abi.md section

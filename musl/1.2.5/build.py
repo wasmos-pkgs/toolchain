@@ -2,8 +2,9 @@
 """Build the host-independent `wasm64-submilli-linux-musl` sysroot:
   - Sanitized Linux 6.12 UAPI headers (`sysroot/include`)
   - musl 1.2.5 `arch/wasm64` (`libc.a`, `libc.so`, `crt1.o`, `Scrt1.o`, `rcrt1.o`)
-  - LLVM 21.1.8 `compiler-rt` builtins (`libclang_rt.builtins-wasm64.a`)
--> `dist/musl-1.2.5_submilli-0.1-wasm64.tar.zst`.
+  - LLVM 21.1.8 `compiler-rt` builtins (`libclang_rt.builtins-wasm64.a`), including the
+    16-byte atomic support routines from `atomic.c`
+->`dist/musl-1.2.5_submilli-0.1-wasm64.tar.zst`.
 """
 
 from __future__ import annotations
@@ -63,6 +64,11 @@ COMPILER_RT_SOURCES = [
     "floatunditf.c", "floatunsitf.c", "floatuntitf.c",
     "multc3.c", "multf3.c", "powitf2.c", "subtf3.c",
     "trunctfdf2.c", "trunctfhf2.c", "trunctfsf2.c",
+    # __atomic_*_16 and the generic-size __atomic_* calls. Wasm atomics stop at 8 bytes, so the
+    # compiler calls these for a 16-byte _Atomic (__int128, long double); they serialize
+    # through a table of spinlocks hashed by address. The table is hidden, one per linked
+    # module, as in upstream compiler-rt.
+    "atomic.c",
 ]
 
 RE_USER = re.compile(r"([\s(])(?:__user|__force|__iomem)(?=\s)")
@@ -322,6 +328,26 @@ def fetch_compiler_rt_sources(repo: str, tag: str, dst: pathlib.Path) -> pathlib
     return builtins
 
 
+def patch_compiler_rt(builtins_dir: pathlib.Path) -> None:
+    """Give the generic `__atomic_*` calls in atomic.c a `size_t` size.
+
+    atomic.c declares the size parameter `int`; the compiler passes a `size_t`. Elsewhere
+    the difference is invisible, but wasm-ld checks signatures, and on wasm64 it replaces
+    every mismatched call with a stub that traps."""
+    atomic_c = builtins_dir / "atomic.c"
+    text = atomic_c.read_text(encoding="utf-8")
+    for fn in (
+        "__atomic_load_c",
+        "__atomic_store_c",
+        "__atomic_compare_exchange_c",
+        "__atomic_exchange_c",
+    ):
+        text = text.replace(f"{fn}(int size,", f"{fn}(size_t size,")
+    if "(int size," in text:
+        raise RuntimeError(f"{atomic_c}: a generic __atomic_* function still takes an int size")
+    atomic_c.write_text(text, encoding="utf-8")
+
+
 def build_compiler_rt(
     builtins_dir: pathlib.Path,
     tc_prefix: pathlib.Path,
@@ -468,6 +494,7 @@ def main() -> None:
     builtins_dir = fetch_compiler_rt_sources(
         str(cfg["llvm_repo"]), str(cfg["llvm_tag"]), sources / "llvm-compiler-rt"
     )
+    patch_compiler_rt(builtins_dir)
     builtins_a = build_compiler_rt(
         builtins_dir, tc_prefix, sysroot, work / "build-compiler-rt", args.jobs
     )

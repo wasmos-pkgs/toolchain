@@ -1,0 +1,26 @@
+mutex trylock 0
+mutex trylock busy 1
+mutex unlock 0
+mutex lock 0
+mutex unlock 0
+spin trylock 0
+spin trylock busy 1
+spin unlock 0
+sem trywait 0
+sem trywait empty 1
+sem value 1
+once runs 1
+cas128 1
+cas128 mismatch 0
+cas128 saw high 1
+cas128 saw low 7
+add128 bits 64-127 68719476737
+add128 bits 0-63 7
+xchg128 old low 7
+xchg128 new 3
+long double x100 375
+cas24 1
+load24 456
+lock free 16 0
+lock free 8 1
+status 0
