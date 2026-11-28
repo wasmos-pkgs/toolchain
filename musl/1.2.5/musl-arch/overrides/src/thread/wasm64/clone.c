@@ -64,8 +64,9 @@ int __clone(int (*func)(void *), void *stack, int flags, void *arg, ...)
 			(long)flags, (long)sp, (long)ptid, (long)boot, (long)ctid);
 	}
 
-	/* Process-spawning clone (e.g. musl posix_spawn with CLONE_VM|CLONE_VFORK|SIGCHLD):
-	 * emulate via full SYS_fork() so the child runs func(arg) in an isolated address space. */
+	/* Process-creating clone (CLONE_VM|CLONE_VFORK|SIGCHLD, as upstream posix_spawn used;
+	 * ours is SYS_spawn and does not come here): emulate via full SYS_fork() so the child
+	 * runs func(arg) in an isolated address space. */
 	long ret = __linux_sys_fork();
 	if (ret == 0) {
 		int code = func(arg);

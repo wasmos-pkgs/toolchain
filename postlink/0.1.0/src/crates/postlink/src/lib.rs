@@ -416,12 +416,13 @@ fn collect_external_fork_symbols(
     initial_needed: &[String],
     lib_dirs: &[PathBuf],
 ) -> (BTreeSet<String>, BTreeSet<String>) {
+    // Imported functions that can reach `fork` even when the library that defines them is not
+    // found (docs/abi.md section 8.2). `system`, `popen` and `posix_spawn` are not here: they
+    // use `SYS_spawn` (section 9) and never fork.
     let mut fork_syms: BTreeSet<String> = [
         "fork",
         "_Fork",
         "vfork",
-        "popen",
-        "system",
         "wordexp",
         "__libc_start_main",
         "__main_argc_argv",
