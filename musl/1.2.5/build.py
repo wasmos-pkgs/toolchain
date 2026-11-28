@@ -329,11 +329,23 @@ def fetch_compiler_rt_sources(repo: str, tag: str, dst: pathlib.Path) -> pathlib
 
 
 def patch_compiler_rt(builtins_dir: pathlib.Path) -> None:
-    """Give the generic `__atomic_*` calls in atomic.c a `size_t` size.
+    """Make compiler-rt's signatures match the calls the compiler emits on wasm64.
 
-    atomic.c declares the size parameter `int`; the compiler passes a `size_t`. Elsewhere
-    the difference is invisible, but wasm-ld checks signatures, and on wasm64 it replaces
-    every mismatched call with a stub that traps."""
+    wasm-ld checks signatures and replaces every call whose signature differs from the
+    definition's with a stub that traps. compiler-rt has two such differences on wasm64,
+    where `long` is 64 bits; on wasm32 `long` and `int` are the same size, so upstream never
+    sees them."""
+    # The comparisons (__eqtf2, __lttf2, __unordtf2, ...) return `long`, but the WebAssembly
+    # backend declares them as returning i32. Every long double comparison trapped.
+    patch_once(
+        builtins_dir / "fp_compare_impl.inc",
+        "defined(__arm64ec__) || defined(__wasm__)",
+        "#if defined(__aarch64__) || defined(__arm64ec__)\n",
+        "#if defined(__aarch64__) || defined(__arm64ec__) || defined(__wasm__)\n",
+    )
+
+    # atomic.c declares the size of the generic __atomic_* calls `int`; the compiler passes a
+    # size_t.
     atomic_c = builtins_dir / "atomic.c"
     text = atomic_c.read_text(encoding="utf-8")
     for fn in (

@@ -95,6 +95,47 @@ fn atomics() {
     check("atomics", b"");
 }
 
+#[test]
+fn longdouble() {
+    check("longdouble", b"");
+}
+
+/// No call into the compiler runtime goes through a signature-mismatch stub.
+///
+/// wasm-ld replaces a call whose signature differs from the definition's with a stub that
+/// traps, named `signature_mismatch:<function>`, and only warns. On wasm64, where `long` is 64
+/// bits, compiler-rt's comparisons and generic atomics did not match the compiler's calls;
+/// build.py patches both. Every program also has a harmless stub for `main`, which
+/// `__main_void` declares with three parameters.
+#[test]
+fn runtime_calls_match_their_definitions() {
+    use wasmparser::{KnownCustom, Name, Parser, Payload};
+
+    for program in ["longdouble", "atomics"] {
+        let wasm = compile(program);
+        let mut stubs = Vec::new();
+        for payload in Parser::new(0).parse_all(&wasm) {
+            if let Payload::CustomSection(reader) = payload.expect("parse the program") {
+                if let KnownCustom::Name(reader) = reader.as_known() {
+                    for name in reader {
+                        if let Name::Function(map) = name.expect("name subsection") {
+                            for naming in map {
+                                let name = naming.expect("function name").name;
+                                if name.starts_with("signature_mismatch:")
+                                    && name != "signature_mismatch:main"
+                                {
+                                    stubs.push(name.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(stubs.is_empty(), "{program}: calls through a signature mismatch: {stubs:?}");
+    }
+}
+
 /// libc's lock primitives are built from Wasm atomic instructions.
 ///
 /// Until M0-06 the target's `a_cas` was a plain load, compare and store, which is only correct
@@ -197,15 +238,6 @@ fn lock_primitives_are_atomic() {
     for name in RUNTIME {
         defined(name);
     }
-    // wasm-ld replaces a call whose signature differs from the definition's with a stub that
-    // traps. compiler-rt declares the generic routines' size as int, the compiler passes a
-    // size_t; build.py corrects atomic.c. (Every program also has a harmless stub for main,
-    // which __main_void declares with three parameters.)
-    let mismatched: Vec<_> = names
-        .keys()
-        .filter(|name| name.starts_with("signature_mismatch:__atomic"))
-        .collect();
-    assert!(mismatched.is_empty(), "calls through a signature mismatch: {mismatched:?}");
 }
 
 /// The calls to signal handlers are made by `__submilli_signal_poll` and by no other function.
