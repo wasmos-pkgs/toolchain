@@ -3,7 +3,7 @@
 
 void __unmapself(void *base, size_t size)
 {
-	__wali_sys_munmap((long)base, (long)size);
+	__linux_sys_munmap((long)base, (long)size);
 	for (;;)
-		__wali_sys_exit(0);
+		__linux_sys_exit(0);
 }

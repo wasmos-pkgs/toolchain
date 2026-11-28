@@ -30,7 +30,7 @@ void __submilli_thread_start(long boot_ptr)
 
 	int code = func(arg);
 	for (;;)
-		__wali_sys_exit(code);
+		__linux_sys_exit(code);
 }
 
 int __clone(int (*func)(void *), void *stack, int flags, void *arg, ...)
@@ -60,17 +60,17 @@ int __clone(int (*func)(void *), void *stack, int flags, void *arg, ...)
 		boot->arg = arg;
 		boot->wasm_tls = td ? (void *)td->dtv : 0;
 		boot->td = td;
-		return (int)__wali_sys_thread_clone(
+		return (int)__linux_sys_thread_clone(
 			(long)flags, (long)sp, (long)ptid, (long)boot, (long)ctid);
 	}
 
 	/* Process-spawning clone (e.g. musl posix_spawn with CLONE_VM|CLONE_VFORK|SIGCHLD):
 	 * emulate via full SYS_fork() so the child runs func(arg) in an isolated address space. */
-	long ret = __wali_sys_fork();
+	long ret = __linux_sys_fork();
 	if (ret == 0) {
 		int code = func(arg);
 		for (;;)
-			__wali_sys_exit(code);
+			__linux_sys_exit(code);
 	}
 	return (int)ret;
 }

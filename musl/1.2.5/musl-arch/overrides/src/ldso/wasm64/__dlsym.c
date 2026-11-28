@@ -13,7 +13,7 @@ static void *wasm_dlsym(void *restrict p, const char *restrict s, void *restrict
 	uintptr_t out_addr = 0;
 	char err[256];
 	err[0] = 0;
-	long r = __wali_sys_dlsym((long)p, (long)s, (long)&out_addr, (long)err, sizeof(err));
+	long r = __linux_sys_dlsym((long)p, (long)s, (long)&out_addr, (long)err, sizeof(err));
 	if (r < 0) {
 		__dl_seterr("%s", err[0] ? err : "Symbol not found");
 		return 0;

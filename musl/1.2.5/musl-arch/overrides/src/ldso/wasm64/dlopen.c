@@ -28,7 +28,7 @@ void __libc_start_init(void)
 	uintptr_t ctors[DL_MAX_CTORS];
 	char err[64];
 	ctors[0] = 0;
-	if (__wali_sys_dlopen(0, RTLD_LAZY | RTLD_GLOBAL, (long)ctors, DL_MAX_CTORS, (long)err, sizeof(err)) > 0
+	if (__linux_sys_dlopen(0, RTLD_LAZY | RTLD_GLOBAL, (long)ctors, DL_MAX_CTORS, (long)err, sizeof(err)) > 0
 	    && ctors[0] > 0) {
 		run_wasm_ctors(ctors);
 		return;
@@ -46,7 +46,7 @@ static void *wasm_dlopen(const char *file, int mode)
 	char err[256];
 	ctors[0] = 0;
 	err[0] = 0;
-	long h = __wali_sys_dlopen((long)file, mode, (long)ctors, DL_MAX_CTORS, (long)err, sizeof(err));
+	long h = __linux_sys_dlopen((long)file, mode, (long)ctors, DL_MAX_CTORS, (long)err, sizeof(err));
 	if (h <= 0) {
 		__dl_seterr("%s", err[0] ? err : "Dynamic loading failed");
 		return 0;
@@ -61,7 +61,7 @@ weak_alias(wasm_dlopen, dlopen);
 void _dlstart(void)
 {
 	static const char msg[] = "musl libc (wasm64) 1.2.5\n";
-	__wali_sys_write(2, (long)msg, sizeof(msg) - 1);
+	__linux_sys_write(2, (long)msg, sizeof(msg) - 1);
 	for (;;)
-		__wali_sys_exit_group(0);
+		__linux_sys_exit_group(0);
 }

@@ -1,8 +1,8 @@
-//! Whole-program call-graph-scoped `wali.SYS_fork` unwind/rewind rewriter.
+//! Whole-program call-graph-scoped `linux.SYS_fork` unwind/rewind rewriter.
 //!
 //! Preserves WebAssembly 3.0 structured control flow (`block`, `loop`, `if`,
 //! `try_table` / `exnref`) while instrumenting *only* the functions that can
-//! transitively reach a process-cloning `wali` import (`SYS_fork`, `SYS_clone`,
+//! transitively reach a process-cloning `linux` import (`SYS_fork`, `SYS_clone`,
 //! `SYS_clone3`). Modules that do not import a process-cloning syscall pass
 //! through with 0% codegen overhead.
 
@@ -23,8 +23,11 @@ use wasmparser::{
     FunctionSectionReader, Name, NameSectionReader, Operator, Parser, Payload, RefType, TypeRef,
     ValType, Validator, WasmFeatures,
 };
-use wasmos_abi::syscalls::{lookup_by_import_name, WALI_MODULE};
-use wasmos_abi::{kernel_block, TargetHeader, TARGET_SECTION_NAME};
+use wasmos_abi::syscalls::{lookup_by_import_name, LINUX_MODULE};
+use wasmos_abi::{
+    kernel_block, TargetHeader, SUBMILLI_KERNEL_BLOCK_IMPORT, SUBMILLI_MODULE, TARGET_ABI_MAJOR,
+    TARGET_ABI_MINOR, TARGET_PROFILE_WASM64_MUSL, TARGET_SECTION_NAME,
+};
 
 pub const FORK_EXPORTS_SECTION_NAME: &str = "submilli.fork_exports";
 
@@ -330,7 +333,7 @@ fn analyze_module(
                     let import = import?;
                     match import.ty {
                         TypeRef::Func(type_idx) | TypeRef::FuncExact(type_idx) => {
-                            let is_process_fork = import.module == WALI_MODULE
+                            let is_process_fork = import.module == LINUX_MODULE
                                 && lookup_by_import_name(import.name)
                                     .is_some_and(|spec| spec.is_process_fork);
                             let may_fork_cross_dso = !is_process_fork
@@ -346,7 +349,9 @@ fn analyze_module(
                         TypeRef::Global(g) => {
                             let idx_u32 = u32::try_from(info.global_types.len())
                                 .map_err(|_| PostlinkError::InvalidIndex("global import"))?;
-                            if import.module == "submilli" && import.name == "__kernel_block" {
+                            if import.module == SUBMILLI_MODULE
+                                && import.name == SUBMILLI_KERNEL_BLOCK_IMPORT
+                            {
                                 info.imported_kb_global = Some(idx_u32);
                             }
                             info.global_types.push(g.content_type);
@@ -2769,9 +2774,9 @@ impl<'m> Reencode for ForkRewriter<'m> {
         }
         if section.name() == TARGET_SECTION_NAME {
             let mut hdr = self.info.target_header.unwrap_or(TargetHeader {
-                major: wasmos_abi::TARGET_ABI_MAJOR,
-                minor: 0,
-                profile: 0,
+                major: TARGET_ABI_MAJOR,
+                minor: TARGET_ABI_MINOR,
+                profile: TARGET_PROFILE_WASM64_MUSL,
                 flags: 0,
             });
             hdr.flags |= TargetHeader::FLAG_FORK_INSTRUMENTED;
@@ -3081,4 +3086,144 @@ pub fn validate_wasm(wasm: &[u8]) -> Result<(), PostlinkError> {
         .validate_all(wasm)
         .map(|_| ())
         .map_err(PostlinkError::Validation)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{rewrite_module, PostlinkError};
+    use wasm_encoder::{
+        CodeSection, CustomSection, EntityType, ExportKind, ExportSection, Function,
+        FunctionSection, GlobalType, ImportSection, Instruction, MemoryType, Module, TypeSection,
+        ValType,
+    };
+    use wasmparser::{Parser, Payload};
+    use wasmos_abi::syscalls::LINUX_MODULE;
+    use wasmos_abi::{
+        TargetHeader, SUBMILLI_KERNEL_BLOCK_IMPORT, SUBMILLI_MEMORY_IMPORT, SUBMILLI_MODULE,
+        TARGET_ABI_MAJOR, TARGET_ABI_MINOR, TARGET_PROFILE_WASM64_MUSL, TARGET_SECTION_NAME,
+    };
+
+    fn build_fork_module(import_module: &str, target_payload: [u8; 16]) -> Vec<u8> {
+        let mut module = Module::new();
+
+        let mut types = TypeSection::new();
+        types.ty().function([], [ValType::I64]);
+        types.ty().function([], []);
+        module.section(&types);
+
+        let mut imports = ImportSection::new();
+        imports.import(
+            SUBMILLI_MODULE,
+            SUBMILLI_MEMORY_IMPORT,
+            MemoryType {
+                minimum: 1,
+                maximum: None,
+                memory64: true,
+                shared: false,
+                page_size_log2: None,
+            },
+        );
+        imports.import(
+            SUBMILLI_MODULE,
+            SUBMILLI_KERNEL_BLOCK_IMPORT,
+            GlobalType {
+                val_type: ValType::I64,
+                mutable: true,
+                shared: false,
+            },
+        );
+        imports.import(import_module, "SYS_fork", EntityType::Function(0));
+        module.section(&imports);
+
+        let mut funcs = FunctionSection::new();
+        funcs.function(1);
+        module.section(&funcs);
+
+        let mut exports = ExportSection::new();
+        exports.export("_start", ExportKind::Func, 1);
+        module.section(&exports);
+
+        let mut code = CodeSection::new();
+        let mut start = Function::new([]);
+        start.instruction(&Instruction::Call(0));
+        start.instruction(&Instruction::Drop);
+        start.instruction(&Instruction::End);
+        code.function(&start);
+        module.section(&code);
+
+        module.section(&CustomSection {
+            name: TARGET_SECTION_NAME.into(),
+            data: target_payload.as_slice().into(),
+        });
+
+        module.finish()
+    }
+
+    fn extract_target_header(wasm: &[u8]) -> Option<Vec<u8>> {
+        for payload in Parser::new(0).parse_all(wasm) {
+            if let Ok(Payload::CustomSection(sec)) = payload {
+                if sec.name() == TARGET_SECTION_NAME {
+                    return Some(sec.data().to_vec());
+                }
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn rewrites_linux_fork_and_sets_v2_target_header_flag() -> Result<(), PostlinkError> {
+        let v2_header = TargetHeader {
+            major: TARGET_ABI_MAJOR,
+            minor: TARGET_ABI_MINOR,
+            profile: TARGET_PROFILE_WASM64_MUSL,
+            flags: 0,
+        };
+        let wasm = build_fork_module(LINUX_MODULE, v2_header.encode());
+        let (rewritten, stats) = rewrite_module(&wasm)?;
+        assert!(stats.instrumented);
+        assert_eq!(stats.fork_reachable_functions, 1);
+
+        let raw = extract_target_header(&rewritten).ok_or(PostlinkError::InvalidTargetHeader)?;
+        let decoded =
+            TargetHeader::decode(&raw).map_err(|_| PostlinkError::InvalidTargetHeader)?;
+        assert_eq!(decoded.major, 2);
+        assert_eq!(decoded.minor, 0);
+        assert_eq!(decoded.profile, 0);
+        assert_eq!(decoded.flags, TargetHeader::FLAG_FORK_INSTRUMENTED);
+        // Verify v2 flags live at bytes 12..16 (reserved 9..12 stay zero).
+        assert_eq!(raw.get(9..12), Some(&[0_u8; 3][..]));
+        assert_eq!(
+            raw.get(12..16),
+            Some(&TargetHeader::FLAG_FORK_INSTRUMENTED.to_le_bytes()[..])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_v1_target_header() {
+        let mut v1_payload = [0_u8; 16];
+        if let Some(prefix) = v1_payload.get_mut(0..6) {
+            prefix.copy_from_slice(b"smli\x01\x00");
+        }
+        let wasm = build_fork_module(LINUX_MODULE, v1_payload);
+        assert!(matches!(
+            rewrite_module(&wasm),
+            Err(PostlinkError::InvalidTargetHeader)
+        ));
+    }
+
+    #[test]
+    fn ignores_legacy_wali_fork_import() -> Result<(), PostlinkError> {
+        let v2_header = TargetHeader {
+            major: TARGET_ABI_MAJOR,
+            minor: TARGET_ABI_MINOR,
+            profile: TARGET_PROFILE_WASM64_MUSL,
+            flags: 0,
+        };
+        let wasm = build_fork_module("wali", v2_header.encode());
+        let (_out, stats) = rewrite_module(&wasm)?;
+        assert!(!stats.instrumented);
+        assert_eq!(stats.fork_reachable_functions, 0);
+        Ok(())
+    }
 }

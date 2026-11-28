@@ -198,13 +198,54 @@ def patch_once(path: pathlib.Path, marker: str, old: str, new: str) -> None:
     path.write_text(text.replace(old, new, 1), encoding="utf-8")
 
 
-def apply_musl_port(musl_src: pathlib.Path) -> None:
+def fetch_abi_sources(repo: str, rev: str, dst: pathlib.Path) -> pathlib.Path:
+    gen = dst / "crates/abi/syscalls/generate.py"
+    if gen.is_file():
+        cur = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=dst,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+        if cur.returncode == 0 and cur.stdout.strip() == rev:
+            print(f"Reusing existing ABI checkout at {dst} ({rev[:12]})", flush=True)
+            return dst
+        shutil.rmtree(dst)
+    elif dst.exists():
+        shutil.rmtree(dst)
+    dst.mkdir(parents=True, exist_ok=True)
+    common.run(["git", "init"], cwd=dst)
+    common.run(["git", "remote", "add", "origin", repo], cwd=dst)
+    common.run(["git", "sparse-checkout", "init", "--cone"], cwd=dst)
+    common.run(["git", "sparse-checkout", "set", "crates/abi"], cwd=dst)
+    common.run(["git", "fetch", "--depth", "1", "origin", rev], cwd=dst)
+    common.run(["git", "checkout", "--detach", "FETCH_HEAD"], cwd=dst)
+    if not gen.is_file():
+        raise RuntimeError(f"Expected ABI generator not found at {gen}")
+    return dst
+
+
+def apply_musl_port(musl_src: pathlib.Path, abi_root: pathlib.Path) -> None:
     dst_arch = musl_src / "arch/wasm64"
     dst_bits = dst_arch / "bits"
     dst_bits.mkdir(parents=True, exist_ok=True)
     for bit_file in sorted((musl_src / "arch/aarch64/bits").glob("*")):
         if bit_file.is_file():
             shutil.copy2(bit_file, dst_bits / bit_file.name)
+
+    abi_syscall_in = abi_root / "crates/abi/syscalls/syscall.h.in"
+    abi_generate = abi_root / "crates/abi/syscalls/generate.py"
+    shutil.copy2(abi_syscall_in, dst_bits / "syscall.h.in")
+    common.run([
+        sys.executable,
+        str(abi_generate),
+        "--only-c",
+        "--input",
+        str(abi_syscall_in),
+        "--c-out",
+        str(dst_bits / "linux_syscalls.h"),
+    ])
 
     copy_tree(TOOL_DIR / "musl-arch/wasm64", dst_arch)
     copy_tree(TOOL_DIR / "musl-arch/overrides", musl_src)
@@ -344,6 +385,7 @@ def main() -> None:
     parser.add_argument("--dist-dir", type=pathlib.Path, default=REPO_ROOT / "dist")
     parser.add_argument("--deps-dir", type=pathlib.Path, default=None)
     parser.add_argument("--work-dir", type=pathlib.Path, default=REPO_ROOT / "build/musl")
+    parser.add_argument("--abi-dir", type=pathlib.Path, default=None, help="Local wasmos repo checkout containing crates/abi (defaults to fetching abi_repo@abi_rev)")
     parser.add_argument("--jobs", type=int, default=os.cpu_count() or 4)
     args = parser.parse_args()
 
@@ -387,10 +429,15 @@ def main() -> None:
     common.git_clone_tag(str(cfg["linux_repo"]), str(cfg["linux_tag"]), linux_src)
     install_uapi_headers(linux_src, sysroot / "include")
 
-    # 2. musl 1.2.5 headers + compiler-rt + full static & shared libc
+    # 2. Fetch canonical ABI source and build musl 1.2.5 headers + compiler-rt + full static & shared libc
+    abi_root = (
+        args.abi_dir.resolve()
+        if args.abi_dir is not None
+        else fetch_abi_sources(str(cfg["abi_repo"]), str(cfg["abi_rev"]), sources / "wasmos-abi")
+    )
     musl_src = sources / "musl"
     common.git_clone_tag(str(cfg["musl_repo"]), str(cfg["musl_tag"]), musl_src)
-    apply_musl_port(musl_src)
+    apply_musl_port(musl_src, abi_root)
 
     musl_build = work / "build-musl"
     if musl_build.exists():
@@ -442,6 +489,7 @@ def main() -> None:
         "upstream_version": cfg["upstream_version"],
         "submilli_version": cfg["submilli_version"],
         "linux_tag": cfg["linux_tag"],
+        "abi_rev": cfg["abi_rev"],
         "triple": TRIPLE,
     }
     (stage / "musl.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")

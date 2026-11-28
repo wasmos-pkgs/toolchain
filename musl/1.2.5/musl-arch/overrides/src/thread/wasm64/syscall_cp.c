@@ -34,5 +34,5 @@ hidden long __syscall_cp_asm(volatile void *cancel_ptr, syscall_arg_t nr,
 {
 	if (*(volatile int *)cancel_ptr)
 		return __cancel();
-	return __wali_sys_fallback(nr, u, v, w, x, y, z);
+	return __linux_sys_fallback(nr, u, v, w, x, y, z);
 }

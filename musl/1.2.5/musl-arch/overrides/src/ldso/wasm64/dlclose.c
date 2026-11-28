@@ -4,7 +4,7 @@
 
 static int wasm_invalid_handle(void *h)
 {
-	if (__wali_sys_dlclose((long)h) < 0) {
+	if (__linux_sys_dlclose((long)h) < 0) {
 		__dl_seterr("Invalid library handle %p", h);
 		return 1;
 	}

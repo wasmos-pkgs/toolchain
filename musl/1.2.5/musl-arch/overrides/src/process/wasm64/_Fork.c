@@ -32,7 +32,7 @@ pid_t _Fork(void)
 	sigset_t set;
 	__block_all_sigs(&set);
 	LOCK(__abort_lock);
-	ret = (pid_t)__wali_sys_fork();
+	ret = (pid_t)__linux_sys_fork();
 	__post_Fork(ret);
 	__restore_sigs(&set);
 	return __syscall_ret(ret);

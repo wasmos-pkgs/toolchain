@@ -9,5 +9,7 @@ linux_repo = "https://github.com/torvalds/linux.git"
 linux_tag = "v6.12"
 llvm_repo = "https://github.com/llvm/llvm-project.git"
 llvm_tag = "llvmorg-21.1.8"
+abi_repo = "https://github.com/submilli/wasmos.git"
+abi_rev = "423c96e985b8084b5ef378f802471bf7d6d99720"
 hosts = ["wasm64"]
 deps = ["postlink/0.1.0", "llvm/21.1.8"]

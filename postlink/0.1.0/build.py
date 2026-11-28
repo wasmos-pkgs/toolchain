@@ -121,6 +121,18 @@ def main() -> None:
         common.run(
             [
                 "cargo",
+                "test",
+                "-p",
+                "wasmos-postlink",
+                "--manifest-path",
+                str(src_dir / "Cargo.toml"),
+                "--target-dir",
+                str(target_dir),
+            ]
+        )
+        common.run(
+            [
+                "cargo",
                 "build",
                 "--release",
                 "-p",
