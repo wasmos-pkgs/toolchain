@@ -1,3 +1,18 @@
+diff --git a/compiler/rustc_session/src/filesearch.rs b/compiler/rustc_session/src/filesearch.rs
+index 00000000..11111111 100644
+--- a/compiler/rustc_session/src/filesearch.rs
++++ b/compiler/rustc_session/src/filesearch.rs
+@@ -75,7 +75,9 @@ fn current_dll_path() -> Result<PathBuf, String> {
+                 let addr = current_dll_path as fn() -> Result<PathBuf, String> as *mut _;
+                 let mut info = std::mem::zeroed();
+                 if libc::dladdr(addr, &mut info) == 0 {
+-                    return Err("dladdr failed".into());
++                    return env::current_exe()
++                        .and_then(try_canonicalize)
++                        .map_err(|e| format!("dladdr failed: {e}"));
+                 }
+                 #[cfg(target_os = "cygwin")]
+                 let fname_ptr = info.dli_fname.as_ptr();
 diff --git a/compiler/rustc_target/src/spec/mod.rs b/compiler/rustc_target/src/spec/mod.rs
 index 57effe3a..5ea492e4 100644
 --- a/compiler/rustc_target/src/spec/mod.rs

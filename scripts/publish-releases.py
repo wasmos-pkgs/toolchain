@@ -111,7 +111,9 @@ def main() -> None:
         "musl": os.environ.get("RES_MUSL", ""),
         "libcxx": os.environ.get("RES_LIBCXX", ""),
         "rustc": os.environ.get("RES_RUSTC", ""),
+        "rustc-wasm64": os.environ.get("RES_RUSTC_WASM64", ""),
     }
+    allow_overwrite = os.environ.get("ALLOW_OVERWRITE", "false").lower() == "true"
     dist = pathlib.Path("all-dist")
     org = os.environ["WASMOS_OCI_ORG"]
 
@@ -155,6 +157,12 @@ def main() -> None:
             stderr=subprocess.DEVNULL,
         )
         checksums = load_existing_checksums(tag, dist) if exists.returncode == 0 else {}
+        collisions = [f.name for f in files if f.name in checksums]
+        if collisions and not allow_overwrite:
+            raise SystemExit(
+                f"Immutable release policy: release '{tag}' already contains assets {collisions}. "
+                f"Bump submilli_version in {rel['tool']}/tool.toml to publish a new immutable release."
+            )
         for f in files:
             checksums[f.name] = hashlib.sha256(f.read_bytes()).hexdigest()
 

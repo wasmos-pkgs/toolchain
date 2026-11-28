@@ -9,7 +9,9 @@ import argparse
 import json
 import os
 import pathlib
+import re
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -113,16 +115,369 @@ def toml_path(p: pathlib.Path) -> str:
     return p.resolve().as_posix()
 
 
+def fetch_crate(name: str, version: str, patches_dir: pathlib.Path) -> pathlib.Path:
+    dst = patches_dir / f"{name}-{version}"
+    if dst.is_dir():
+        return dst
+    patches_dir.mkdir(parents=True, exist_ok=True)
+    archive = patches_dir / f"{name}-{version}.crate"
+    url = f"https://static.crates.io/crates/{name}/{name}-{version}.crate"
+    print(f"Downloading {url}", flush=True)
+    urllib.request.urlretrieve(url, archive)
+    with tarfile.open(archive, "r:gz") as tf:
+        tf.extractall(patches_dir)
+    archive.unlink(missing_ok=True)
+    if not dst.is_dir():
+        raise SystemExit(f"Expected crate directory {dst}")
+    return dst
+
+
+def write_llvm_config_shim(llvm_dev: pathlib.Path, llvm_ver: str, shim_path: pathlib.Path) -> None:
+    shim_code = f'''#!/usr/bin/env python3
+import pathlib, sys
+
+LLVM_DEV = pathlib.Path({str(llvm_dev.resolve())!r})
+LIB_DIR = LLVM_DEV / "lib"
+INC_DIR = LLVM_DEV / "include"
+
+all_libs = sorted(
+    p.stem[3:] for p in LIB_DIR.glob("libLLVM*.a")
+    if p.stem != "libLLVMLineEditor"
+)
+
+args = sys.argv[1:]
+out = []
+i = 0
+while i < len(args):
+    a = args[i]
+    if a == "--version":
+        out.append({llvm_ver!r})
+    elif a == "--prefix":
+        out.append(str(LLVM_DEV))
+    elif a == "--bindir":
+        out.append(str(LLVM_DEV / "bin"))
+    elif a == "--includedir":
+        out.append(str(INC_DIR))
+    elif a == "--libdir":
+        out.append(str(LIB_DIR))
+    elif a == "--cmakedir":
+        out.append(str(LIB_DIR / "cmake/llvm"))
+    elif a == "--host-target":
+        out.append({TRIPLE!r})
+    elif a == "--build-mode":
+        out.append("Release")
+    elif a == "--assertion-mode":
+        out.append("OFF")
+    elif a == "--has-rtti":
+        out.append("NO")
+    elif a == "--shared-mode":
+        out.append("static")
+    elif a == "--targets-built":
+        out.append("WebAssembly")
+    elif a == "--components":
+        out.append("webassembly ipo bitreader bitwriter linker asmparser lto coverage instrumentation all-targets")
+    elif a == "--cxxflags":
+        out.append(
+            f"-I{{INC_DIR}} -std=c++17 -Os -ffunction-sections -fdata-sections "
+            "-fno-exceptions -funwind-tables -fno-rtti "
+            "-D_GNU_SOURCE -D__STDC_CONSTANT_MACROS -D__STDC_FORMAT_MACROS -D__STDC_LIMIT_MACROS "
+            "-DLLVM_BUILD_STATIC"
+        )
+    elif a == "--ldflags":
+        out.append(f"-L{{LIB_DIR}}")
+    elif a == "--libs":
+        out.append(" ".join(f"-l{{name}}" for name in all_libs))
+        break
+    elif a in ("--system-libs", "--link-static", "--link-shared"):
+        pass
+    i += 1
+print(" ".join(out))
+'''
+    shim_path.write_text(shim_code, encoding="utf-8")
+    shim_path.chmod(shim_path.stat().st_mode | stat.S_IEXEC)
+
+
+def build_linux_wasm64(
+    cfg: dict[str, object],
+    tag: str,
+    work: pathlib.Path,
+    dist_dir: pathlib.Path,
+    deps_dir: pathlib.Path | None,
+    toolchain_override: pathlib.Path | None,
+    llvm_dev_override: pathlib.Path | None,
+) -> None:
+    hid = common.host_id()
+    tc_prefix = work / f"tc-{hid}-for-wasm64"
+    llvm_dev = work / "llvm-dev-linux-wasm64"
+
+    if toolchain_override is not None:
+        tc_prefix = toolchain_override.resolve()
+    else:
+        if tc_prefix.exists():
+            shutil.rmtree(tc_prefix)
+        tc_prefix.mkdir(parents=True, exist_ok=True)
+        for kind in ("postlink", "llvm", "musl", "libcxx", "rustc"):
+            dirs = sorted((REPO_ROOT / kind).glob("*/tool.toml"))
+            if not dirs:
+                raise SystemExit(f"Missing {kind}/*/tool.toml")
+            dep_cfg = common.load_tool_toml(dirs[-1].parent)
+            dep_tag = common.release_tag(dep_cfg)
+            suffix = "wasm64" if kind in ("musl", "libcxx") else hid
+            dest = tc_prefix / "rustc" if kind == "rustc" else tc_prefix
+            common.fetch_tool_artifact(
+                dep_tag,
+                f"{dep_tag}-{suffix}.tar.zst",
+                dest,
+                local_dir=deps_dir,
+            )
+        postlink_src = tc_prefix / "bin/wasmos-postlink"
+        postlink_dst = tc_prefix / "llvm/bin/wasmos-postlink"
+        if postlink_src.is_file():
+            shutil.copy2(postlink_src, postlink_dst)
+            postlink_dst.chmod(0o755)
+        builtins_a = tc_prefix / "sysroot/lib/libclang_rt.builtins-wasm64.a"
+        res_dir = subprocess.check_output(
+            [str(tc_prefix / "llvm/bin/clang"), f"--target={TRIPLE}", "-print-resource-dir"],
+            text=True,
+        ).strip()
+        for dst in (
+            pathlib.Path(res_dir) / "lib/linux/libclang_rt.builtins-wasm64.a",
+            pathlib.Path(res_dir) / "lib/wasm64-unknown-linux-musl/libclang_rt.builtins.a",
+        ):
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(builtins_a, dst)
+
+    llvm_dirs = sorted((REPO_ROOT / "llvm").glob("*/tool.toml"))
+    llvm_cfg = common.load_tool_toml(llvm_dirs[-1].parent)
+    llvm_tag = common.release_tag(llvm_cfg)
+    llvm_ver = str(llvm_cfg["upstream_version"])
+
+    if llvm_dev_override is not None:
+        llvm_dev = llvm_dev_override.resolve()
+    else:
+        if llvm_dev.exists():
+            shutil.rmtree(llvm_dev)
+        llvm_dev.mkdir(parents=True, exist_ok=True)
+        dev_tag = f"llvm-dev-{llvm_cfg['upstream_version']}_submilli-{llvm_cfg['submilli_version']}"
+        common.fetch_tool_artifact(
+            llvm_tag,
+            f"{dev_tag}-linux-wasm64.tar.zst",
+            llvm_dev,
+            local_dir=deps_dir,
+        )
+
+    rust_src = work / "rust-src-wasm64"
+    common.git_clone_tag(str(cfg["upstream_repo"]), str(cfg["upstream_tag"]), rust_src)
+    common.run(["git", "submodule", "update", "--init", "--depth", "1", "library/backtrace"], cwd=rust_src)
+    common.apply_patch_idempotent(
+        rust_src, normalize_patch_lf(TOOL_DIR / f"rust-{cfg['upstream_version']}-submilli.patch", work)
+    )
+    common.apply_patch_idempotent(
+        rust_src / "library/backtrace", normalize_patch_lf(TOOL_DIR / "backtrace-wasm64.patch", work)
+    )
+    fetch_and_patch_libc(
+        str(cfg["libc_version"]),
+        work,
+        rust_src / "library/wasmos-libc",
+        TOOL_DIR / f"libc-{cfg['libc_version']}-submilli.patch",
+    )
+
+    # Match locked `libc` version in rust-src/Cargo.lock so [patch.crates-io] applies cleanly
+    lock_text = (rust_src / "Cargo.lock").read_text(encoding="utf-8")
+    m_libc = re.search(r'name = "libc"\nversion = "([^"]+)"', lock_text)
+    if m_libc:
+        locked_libc = m_libc.group(1)
+        libc_toml = rust_src / "library/wasmos-libc/Cargo.toml"
+        libc_toml.write_text(
+            re.sub(r'^version = "[^"]+"', f'version = "{locked_libc}"', libc_toml.read_text(encoding="utf-8"), count=1, flags=re.MULTILINE),
+            encoding="utf-8",
+        )
+
+    m_lrs = re.search(r'name = "linux-raw-sys"\nversion = "([^"]+)"', lock_text)
+    m_rx = re.search(r'name = "rustix"\nversion = "([^"]+)"', lock_text)
+    m_st = re.search(r'name = "stacker"\nversion = "([^"]+)"', lock_text)
+    patches_dir = work / "crate-patches-wasm64"
+    lrs_dir = fetch_crate("linux-raw-sys", m_lrs.group(1) if m_lrs else "0.11.0", patches_dir)
+    rx_dir = fetch_crate("rustix", m_rx.group(1) if m_rx else "1.1.2", patches_dir)
+    st_dir = fetch_crate("stacker", m_st.group(1) if m_st else "0.1.21", patches_dir)
+
+    lrs_lib = lrs_dir / "src/lib.rs"
+    lrs_t = lrs_lib.read_text(encoding="utf-8")
+    if 'target_arch = "wasm64"' not in lrs_t:
+        lrs_lib.write_text(
+            lrs_t.replace('target_arch = "aarch64"', 'any(target_arch = "aarch64", target_arch = "wasm64")'),
+            encoding="utf-8",
+        )
+    rx_ioctl = rx_dir / "src/ioctl/linux.rs"
+    rx_it = rx_ioctl.read_text(encoding="utf-8")
+    if 'target_arch = "wasm64"' not in rx_it:
+        rx_ioctl.write_text(
+            rx_it.replace('target_arch = "csky"', 'target_arch = "csky",\n    target_arch = "wasm64"'),
+            encoding="utf-8",
+        )
+    rx_c = rx_dir / "src/backend/libc/c.rs"
+    rx_ct = rx_c.read_text(encoding="utf-8")
+    if 'target_arch = "wasm64"' not in rx_ct:
+        rx_c.write_text(
+            rx_ct.replace(
+                'all(target_arch = "loongarch64", target_env = "musl")',
+                'all(target_arch = "loongarch64", target_env = "musl"),\n        all(target_arch = "wasm64", target_env = "musl")',
+            ),
+            encoding="utf-8",
+        )
+    st_mod = st_dir / "src/backends/mod.rs"
+    st_t = st_mod.read_text(encoding="utf-8")
+    if 'target_arch = "wasm64"' not in st_t:
+        st_mod.write_text(
+            st_t.replace('if #[cfg(miri)]', 'if #[cfg(any(miri, target_arch = "wasm64"))]'),
+            encoding="utf-8",
+        )
+
+    # Link rustc_driver statically into rustc-main for static wasm64 host
+    rd_toml = rust_src / "compiler/rustc_driver/Cargo.toml"
+    rd_toml.write_text(
+        rd_toml.read_text(encoding="utf-8").replace('crate-type = ["dylib"]', 'crate-type = ["rlib"]'),
+        encoding="utf-8",
+    )
+
+    ws_toml = rust_src / "Cargo.toml"
+    ws_text = ws_toml.read_text(encoding="utf-8")
+    if "wasmos-libc" not in ws_text:
+        ws_text += f"""
+[patch.crates-io]
+libc = {{ path = "{toml_path(rust_src / 'library/wasmos-libc')}" }}
+linux-raw-sys = {{ path = "{toml_path(lrs_dir)}" }}
+rustix = {{ path = "{toml_path(rx_dir)}" }}
+stacker = {{ path = "{toml_path(st_dir)}" }}
+"""
+        ws_toml.write_text(ws_text, encoding="utf-8")
+
+    llvm_shim = work / "llvm-config-wasm64"
+    write_llvm_config_shim(llvm_dev, llvm_ver, llvm_shim)
+
+    host_rustc = tc_prefix / "rustc/bin/rustc"
+    host_cargo = tc_prefix / "rustc/bin/cargo"
+    host_ver = subprocess.check_output([str(host_rustc), "--version"], text=True).strip()
+    # Match host rustc's exact version string (e.g. `1.94.1-dev`) so target std .rlibs match byte-for-byte
+    cfg_version = host_ver.removeprefix("rustc ").strip()
+
+    target_dir = work / "target-linux-wasm64"
+    env = os.environ.copy()
+    env["PATH"] = f"{tc_prefix / 'bin'}:{tc_prefix / 'rustc/bin'}:{env.get('PATH', '')}"
+    env["RUSTC"] = str(host_rustc)
+    env["RUSTC_BOOTSTRAP"] = "1"
+    env["RUSTC_INSTALL_BINDIR"] = "bin"
+    env["CFG_RELEASE"] = f"{cfg['upstream_version']}-dev"
+    env["CFG_RELEASE_CHANNEL"] = "dev"
+    env["CFG_VERSION"] = cfg_version
+    env["CFG_DEFAULT_CODEGEN_BACKEND"] = "llvm"
+    env["CFG_LIBDIR_RELATIVE"] = "lib"
+    env["CFG_OMIT_GIT_HASH"] = "1"
+    env["CFG_COMPILER_HOST_TRIPLE"] = TRIPLE
+    env["LLVM_CONFIG"] = str(llvm_shim)
+    env["LLVM_USE_LIBCXX"] = "1"
+    env["LLVM_LINKER_FLAGS"] = f"-L{tc_prefix / 'sysroot/lib'} -lc++abi"
+    env["REAL_LIBRARY_PATH_VAR"] = "DYLD_LIBRARY_PATH" if hid.startswith("darwin-") else "LD_LIBRARY_PATH"
+    env["CC_wasm64_submilli_linux_musl"] = str(tc_prefix / f"bin/{TRIPLE}-clang")
+    env["CXX_wasm64_submilli_linux_musl"] = str(tc_prefix / f"bin/{TRIPLE}-clang++")
+    env["AR_wasm64_submilli_linux_musl"] = str(tc_prefix / f"bin/{TRIPLE}-ar")
+    env["CARGO_TARGET_WASM64_SUBMILLI_LINUX_MUSL_LINKER"] = str(tc_prefix / f"bin/{TRIPLE}-rust-linker")
+    env["CARGO_PROFILE_RELEASE_OPT_LEVEL"] = "s"
+    env["CARGO_PROFILE_RELEASE_CODEGEN_UNITS"] = "16"
+    env["RUSTFLAGS"] = "-C link-arg=-Wl,--gc-sections"
+
+    common.run(
+        [
+            str(host_cargo),
+            "build",
+            "--release",
+            "--target",
+            TRIPLE,
+            "--manifest-path",
+            str(rust_src / "Cargo.toml"),
+            "--target-dir",
+            str(target_dir),
+            "-p",
+            "rustc-main",
+            "--bin",
+            "rustc-main",
+            "--features",
+            "llvm",
+        ],
+        env=env,
+    )
+
+    built_bin = target_dir / TRIPLE / "release/rustc-main"
+    if not built_bin.is_file():
+        raise SystemExit(f"Expected cross-compiled rustc not found: {built_bin}")
+
+    pkg_stage = work / "stage-linux-wasm64"
+    if pkg_stage.exists():
+        shutil.rmtree(pkg_stage)
+    dst_rustc = pkg_stage / "bin/rustc"
+    dst_rustc.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(built_bin, dst_rustc)
+    common.run([
+        str(tc_prefix / f"bin/{TRIPLE}-strip"),
+        "--strip-debug",
+        "--keep-section=submilli.target",
+        str(dst_rustc),
+    ])
+    if dst_rustc.read_bytes()[:4] != b"\x00asm":
+        raise SystemExit(f"Cross-compiled rustc is not Wasm: {dst_rustc}")
+    dst_rustc.chmod(0o755)
+
+    # Bundle precompiled wasm64-submilli-linux-musl target std/core/alloc/proc_macro/test .rlibs
+    src_rustlib = tc_prefix / "rustc/lib/rustlib" / TRIPLE / "lib"
+    dst_rustlib = pkg_stage / "lib/rustlib" / TRIPLE / "lib"
+    shutil.copytree(src_rustlib, dst_rustlib, symlinks=True)
+
+    # Restore original libc version in bundled share/wasmos/libc
+    fetch_and_patch_libc(
+        str(cfg["libc_version"]),
+        work,
+        pkg_stage / "share/wasmos/libc",
+        TOOL_DIR / f"libc-{cfg['libc_version']}-submilli.patch",
+    )
+
+    meta = {
+        "name": cfg["name"],
+        "tag": tag,
+        "upstream_version": cfg["upstream_version"],
+        "submilli_version": cfg["submilli_version"],
+        "host": "linux-wasm64",
+        "host_triple": TRIPLE,
+        "target_triple": TRIPLE,
+    }
+    (pkg_stage / "rustc.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+    out_archive = dist_dir / f"{tag}-linux-wasm64.tar.zst"
+    common.pack_tar_zst(pkg_stage, out_archive)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--dist-dir", type=pathlib.Path, default=REPO_ROOT / "dist")
     parser.add_argument("--deps-dir", type=pathlib.Path, default=None)
+    parser.add_argument("--toolchain", type=pathlib.Path, default=None)
+    parser.add_argument("--llvm-dev", type=pathlib.Path, default=None)
+    parser.add_argument("--target-host", default="", help="Target host id (defaults to current host; supports 'linux-wasm64')")
     parser.add_argument("--work-dir", type=pathlib.Path, default=REPO_ROOT / "build/rustc")
     parser.add_argument("--jobs", type=int, default=os.cpu_count() or 4)
     args = parser.parse_args()
 
     cfg = common.load_tool_toml(TOOL_DIR)
     tag = common.release_tag(cfg)
+    if args.target_host == "linux-wasm64":
+        build_linux_wasm64(
+            cfg,
+            tag,
+            args.work_dir.resolve(),
+            args.dist_dir.resolve(),
+            args.deps_dir,
+            args.toolchain,
+            args.llvm_dev,
+        )
+        return
     hid = common.host_id()
     host_triple = common.host_rust_triple(hid)
     sfx = common.exe_suffix()

@@ -84,6 +84,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--base", default="")
     parser.add_argument("--head", default="HEAD")
+    parser.add_argument("--tag", default="", help="Git release tag (e.g. 'release-submilli-0.2' or 'llvm-21.1.8_submilli-0.2')")
     parser.add_argument("--tools", default="", help="Comma-separated tool IDs (e.g. 'rustc/1.94.1'), 'all', or ''")
     parser.add_argument("--hosts", default="all", help="Comma-separated hosts (incl. 'linux-wasm64') or 'all'")
     parser.add_argument("--expand-deps", action="store_true", default=True)
@@ -93,7 +94,19 @@ def main() -> None:
     all_tools = discover_tools()
     seeds: set[str] = set()
 
-    if args.tools:
+    if args.tag:
+        tag_str = args.tag.strip()
+        if tag_str.startswith("release-"):
+            seeds = set(all_tools.keys())
+        else:
+            matched = [tid for tid, cfg in all_tools.items() if str(cfg["_tag"]) == tag_str]
+            if not matched:
+                raise SystemExit(
+                    f"Release tag '{tag_str}' does not match any tool.toml tag "
+                    f"(available: {sorted(str(c['_tag']) for c in all_tools.values())})"
+                )
+            seeds.update(matched)
+    elif args.tools:
         if args.tools.strip().lower() == "all":
             seeds = set(all_tools.keys())
         else:
@@ -136,9 +149,10 @@ def main() -> None:
         if unknown:
             raise SystemExit(f"Unknown hosts: {sorted(unknown)}")
 
-    # Stage-2 `linux-wasm64` cross-compiles depend on the Stage-1 sysroot/tools:
+    # Stage-2/3 `linux-wasm64` cross-compiles depend on the Stage-1 sysroot/tools:
     # - `llvm (linux-wasm64)` also rebuilds if `libcxx` or `musl` changed (without rebuilding native `llvm`)
     # - `postlink (linux-wasm64)` also rebuilds if `rustc` or `musl` changed (without rebuilding native `postlink`)
+    # - `rustc (linux-wasm64)` also rebuilds if `libcxx`, `musl`, `llvm`, or `rustc` changed
     stage2_selected: set[str] = set(selected)
     if args.expand_deps:
         if any(all_tools[t]["name"] in ("musl", "libcxx", "llvm") for t in selected):
@@ -148,6 +162,10 @@ def main() -> None:
         if any(all_tools[t]["name"] in ("musl", "rustc", "postlink") for t in selected):
             for tid, cfg in all_tools.items():
                 if cfg["name"] == "postlink" and "linux-wasm64" in cfg.get("hosts", []):
+                    stage2_selected.add(tid)
+        if any(all_tools[t]["name"] in ("musl", "libcxx", "llvm", "rustc") for t in selected):
+            for tid, cfg in all_tools.items():
+                if cfg["name"] == "rustc" and "linux-wasm64" in cfg.get("hosts", []):
                     stage2_selected.add(tid)
 
     def build_native_matrix(kind: str) -> list[dict[str, str]]:
@@ -204,6 +222,7 @@ def main() -> None:
     libcxx_matrix = build_target_only_matrix("libcxx")
     postlink_wasm64_matrix = build_wasm64_host_matrix("postlink")
     llvm_wasm64_matrix = build_wasm64_host_matrix("llvm")
+    rustc_wasm64_matrix = build_wasm64_host_matrix("rustc")
 
     release_tids = sorted(selected | stage2_selected)
     releases = [
@@ -218,7 +237,7 @@ def main() -> None:
 
     has_any = any((
         postlink_matrix, llvm_matrix, musl_matrix, libcxx_matrix,
-        rustc_matrix, postlink_wasm64_matrix, llvm_wasm64_matrix,
+        rustc_matrix, postlink_wasm64_matrix, llvm_wasm64_matrix, rustc_wasm64_matrix,
     ))
 
     outputs = {
@@ -230,6 +249,7 @@ def main() -> None:
         "rustc_matrix": json.dumps(rustc_matrix),
         "postlink_wasm64_matrix": json.dumps(postlink_wasm64_matrix),
         "llvm_wasm64_matrix": json.dumps(llvm_wasm64_matrix),
+        "rustc_wasm64_matrix": json.dumps(rustc_wasm64_matrix),
         "releases": json.dumps(releases),
     }
 
@@ -242,6 +262,7 @@ def main() -> None:
         "rustc": len(rustc_matrix),
         "postlink_wasm64": len(postlink_wasm64_matrix),
         "llvm_wasm64": len(llvm_wasm64_matrix),
+        "rustc_wasm64": len(rustc_wasm64_matrix),
     }, indent=2))
 
     gh_out = os.environ.get("GITHUB_OUTPUT")

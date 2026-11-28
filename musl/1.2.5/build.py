@@ -216,6 +216,12 @@ def apply_musl_port(musl_src: pathlib.Path) -> None:
         "s390x*) ARCH=s390x ;;\nwasm64*) ARCH=wasm64 ;;",
     )
     patch_once(
+        musl_src / "include/limits.h",
+        "#define PTHREAD_KEYS_MAX 1024",
+        "#define PTHREAD_KEYS_MAX 128",
+        "#define PTHREAD_KEYS_MAX 1024",
+    )
+    patch_once(
         musl_src / "include/setjmp.h",
         "__sigsetjmp_save",
         "#define setjmp setjmp",
