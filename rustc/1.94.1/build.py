@@ -296,11 +296,16 @@ crt-static = true
         raise SystemExit(f"Smoke test binary is not Wasm (magic={magic!r})")
     print(f"Smoke test OK -> {smoke_out} ({smoke_out.stat().st_size} bytes, valid wasm64)", flush=True)
 
-    # Package stage1 sysroot cleanly (plus official matching cargo & patched libc source)
+    # Package stage1 sysroot cleanly (skip bootstrap's rustc-src/src junctions/symlinks & Windows .pdb files)
     pkg_stage = work / f"stage-{hid}"
     if pkg_stage.exists():
         shutil.rmtree(pkg_stage)
-    shutil.copytree(stage1, pkg_stage, symlinks=True)
+    shutil.copytree(
+        stage1,
+        pkg_stage,
+        symlinks=True,
+        ignore=shutil.ignore_patterns("rustc-src", "src", "*.pdb"),
+    )
 
     bundled_cargo = bundle_official_cargo(
         str(cfg["upstream_version"]),
