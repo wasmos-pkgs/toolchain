@@ -20,7 +20,7 @@ TOOL_KINDS = ("postlink", "llvm", "musl", "rustc")
 HOST_RUNNERS = {
     "linux-amd64": "ubuntu-latest",
     "linux-arm64": "ubuntu-24.04-arm",
-    "darwin-arm64": "macos-14",
+    "darwin-arm64": "macos-latest",
     "windows-amd64": "windows-latest",
 }
 
