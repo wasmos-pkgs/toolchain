@@ -520,8 +520,13 @@ def main() -> None:
         ld_musl.unlink()
     os.symlink("libc.so", ld_musl)
 
-    # Stage sysroot/ + metadata
+    # Stage sysroot/ + CMake toolchain file + metadata
     shutil.copytree(sysroot, stage / "sysroot", symlinks=True)
+    cmake_src = REPO_ROOT / "share/cmake/wasm64-submilli-linux-musl.cmake"
+    if cmake_src.is_file():
+        cmake_dst = stage / "share/cmake/wasm64-submilli-linux-musl.cmake"
+        cmake_dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(cmake_src, cmake_dst)
     meta = {
         "name": cfg["name"],
         "tag": tag,
