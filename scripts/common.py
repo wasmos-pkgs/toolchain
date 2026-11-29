@@ -150,11 +150,15 @@ def extract_tar_zst(archive: pathlib.Path, dest_dir: pathlib.Path) -> None:
     try:
         with tarfile.open(fileobj=proc.stdout, mode="r|") as tf:
             tf.extractall(dest_dir)
+        # Drain trailing tar EOF padding so zstd finishes cleanly instead of
+        # hitting EPIPE (exit 70) on Windows when the pipe closes early.
+        while proc.stdout.read(65536):
+            pass
     finally:
         proc.stdout.close()
         rc = proc.wait()
-        if rc != 0:
-            raise RuntimeError(f"zstd -dc failed on {archive} (exit {rc})")
+    if rc != 0:
+        raise RuntimeError(f"zstd -dc failed on {archive} (exit {rc})")
 
 
 def fetch_tool_artifact(
