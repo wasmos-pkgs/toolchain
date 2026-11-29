@@ -50,3 +50,7 @@ set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
 set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
 set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
 set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
+
+# Wasm binaries do not carry ELF RPATHs; skipping RPATH prevents CMake from
+# scheduling CMakeRelink.dir relinks that break `cmake --install` on non-ELF hosts.
+set(CMAKE_SKIP_RPATH ON)
