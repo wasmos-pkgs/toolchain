@@ -1173,3 +1173,22 @@ index 0584c941d..371407139 100644
        .Default(Triple::UnknownVendor);
  }
  
+diff --git a/llvm/lib/Target/WebAssembly/WebAssemblyISelLowering.cpp b/llvm/lib/Target/WebAssembly/WebAssemblyISelLowering.cpp
+--- a/llvm/lib/Target/WebAssembly/WebAssemblyISelLowering.cpp
++++ b/llvm/lib/Target/WebAssembly/WebAssemblyISelLowering.cpp
+@@ -1257,6 +1257,15 @@
+         }
+       }
+     }
++
++    // Byval arguments copy into a local stack object in the caller's frame
++    // below, which would be deallocated before a tail call runs.
++    for (const ISD::OutputArg &Out : CLI.Outs) {
++      if (Out.Flags.isByVal() && Out.Flags.getByValSize() != 0) {
++        NoTail("WebAssembly does not support tail calling with byval arguments");
++        break;
++      }
++    }
+   }
+ 
+   SmallVectorImpl<ISD::InputArg> &Ins = CLI.Ins;
