@@ -10,13 +10,18 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static COMPILE_SEQ: AtomicUsize = AtomicUsize::new(0);
 
 fn compile(name: &str) -> Vec<u8> {
     let cc = std::env::var("SIGTEST_CC")
         .expect("set SIGTEST_CC to the wasm64-submilli-linux-musl C compiler");
     let cflags = std::env::var("SIGTEST_CFLAGS").unwrap_or_default();
     let programs = Path::new(env!("CARGO_MANIFEST_DIR")).join("programs");
-    let out = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}.wasm"));
+    let seq = COMPILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let out = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("{name}-{}-{seq}.wasm", std::process::id()));
     let status = Command::new(&cc)
         .args(cflags.split_whitespace())
         .args(["-static", "-O2", "-Wall", "-Werror", "-Wno-unused-function"])
@@ -26,7 +31,9 @@ fn compile(name: &str) -> Vec<u8> {
         .status()
         .expect("run the compiler");
     assert!(status.success(), "compiling {name}.c failed");
-    std::fs::read(&out).expect("read the compiled program")
+    let bytes = std::fs::read(&out).expect("read the compiled program");
+    let _ = std::fs::remove_file(&out);
+    bytes
 }
 
 fn check(name: &str, stdin: &[u8]) {
