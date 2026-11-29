@@ -866,6 +866,7 @@ source = "git+https://github.com/submilli/wasmos.git?tag=abi-v2.0.0#bdd425bc04b3
 name = "wasmos-postlink"
 version = "0.1.0"
 dependencies = [
+ "gimli",
  "wasm-encoder 0.263.0",
  "wasmos-abi",
  "wasmparser 0.263.0",
