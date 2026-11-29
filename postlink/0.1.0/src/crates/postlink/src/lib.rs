@@ -43,6 +43,12 @@ use wasmparser::{
     TypeSectionReader, ValType, Validator, WasmFeatures,
 };
 
+mod dwarf;
+
+use crate::dwarf::{
+    is_dwarf_section, rewrite_dwarf_sections, uleb128_len, CodeOffsetMap, FuncCodeMap,
+};
+
 pub const FORK_EXPORTS_SECTION_NAME: &str = "submilli.fork_exports";
 
 /// Module of the signal-poll import added to position-independent modules
@@ -924,6 +930,7 @@ fn compute_fork_reachable(
 enum AstNode<'a> {
     Instr {
         op: Operator<'a>,
+        orig_off: Option<u64>,
         fork_site: Option<u32>,
         in_stack: Vec<ValType>,
         out_stack: Vec<ValType>,
@@ -933,6 +940,8 @@ enum AstNode<'a> {
     },
     Block {
         blockty: BlockType,
+        orig_off: u64,
+        end_off: u64,
         body: Vec<AstNode<'a>>,
         fork_range: Option<(u32, u32)>,
         in_stack: Vec<ValType>,
@@ -943,6 +952,8 @@ enum AstNode<'a> {
     },
     Loop {
         blockty: BlockType,
+        orig_off: u64,
+        end_off: u64,
         body: Vec<AstNode<'a>>,
         fork_range: Option<(u32, u32)>,
         in_stack: Vec<ValType>,
@@ -953,6 +964,9 @@ enum AstNode<'a> {
     },
     If {
         blockty: BlockType,
+        orig_off: u64,
+        else_off: Option<u64>,
+        end_off: u64,
         then_body: Vec<AstNode<'a>>,
         else_body: Vec<AstNode<'a>>,
         has_else: bool,
@@ -968,6 +982,8 @@ enum AstNode<'a> {
     },
     TryTable {
         blockty: BlockType,
+        orig_off: u64,
+        end_off: u64,
         catches: Vec<Catch>,
         body: Vec<AstNode<'a>>,
         fork_range: Option<(u32, u32)>,
@@ -1113,18 +1129,18 @@ impl ScopeState {
 impl<'m> TypeTracker<'m> {
     fn parse_body(
         &mut self,
-        ops: &[Operator<'m>],
-    ) -> Result<(Vec<AstNode<'m>>, bool), PostlinkError> {
+        ops: &[(u64, Operator<'m>)],
+    ) -> Result<(Vec<AstNode<'m>>, bool, u64), PostlinkError> {
         let mut pos = 0_usize;
         let func_state = ScopeState::new(Vec::new());
-        let (nodes, end_poly, next_pos, saw_else) =
+        let (nodes, end_poly, next_pos, saw_else, end_off) =
             self.parse_seq(ops, &mut pos, func_state, false)?;
         if saw_else || next_pos != ops.len() {
             return Err(PostlinkError::UnsupportedForkConstruct(
                 "unexpected trailing operators after function end".into(),
             ));
         }
-        Ok((nodes, end_poly))
+        Ok((nodes, end_poly, end_off))
     }
 
     fn alloc_site(&mut self) -> Result<u32, PostlinkError> {
@@ -1138,36 +1154,39 @@ impl<'m> TypeTracker<'m> {
 
     fn parse_seq(
         &mut self,
-        ops: &[Operator<'m>],
+        ops: &[(u64, Operator<'m>)],
         pos: &mut usize,
         mut state: ScopeState,
         allow_else: bool,
-    ) -> Result<(Vec<AstNode<'m>>, bool, usize, bool), PostlinkError> {
+    ) -> Result<(Vec<AstNode<'m>>, bool, usize, bool, u64), PostlinkError> {
         let mut out = Vec::new();
-        while let Some(op) = ops.get(*pos) {
+        while let Some((orig_off, op)) = ops.get(*pos) {
+            let orig_off = *orig_off;
             *pos = pos
                 .checked_add(1)
                 .ok_or(PostlinkError::InvalidIndex("op cursor"))?;
 
             match op {
                 Operator::End => {
-                    return Ok((out, state.polymorphic, *pos, false));
+                    return Ok((out, state.polymorphic, *pos, false, orig_off));
                 }
                 Operator::Else if allow_else => {
-                    return Ok((out, state.polymorphic, *pos, true));
+                    return Ok((out, state.polymorphic, *pos, true, orig_off));
                 }
                 Operator::Block { blockty } => {
                     let (params, results) = block_sig(self.info, *blockty)?;
                     let in_stack = state.stack.clone();
                     state.pop_n(params.len())?;
                     let inner_state = ScopeState::new(params.clone());
-                    let (body, body_end_poly, _, _) =
+                    let (body, body_end_poly, _, _, end_off) =
                         self.parse_seq(ops, pos, inner_state, false)?;
                     let fork_range = list_fork_range(&body);
                     state.push_slice(&results);
                     let out_stack = state.stack.clone();
                     out.push(AstNode::Block {
                         blockty: *blockty,
+                        orig_off,
+                        end_off,
                         body,
                         fork_range,
                         in_stack,
@@ -1182,13 +1201,15 @@ impl<'m> TypeTracker<'m> {
                     let in_stack = state.stack.clone();
                     state.pop_n(params.len())?;
                     let inner_state = ScopeState::new(params.clone());
-                    let (body, body_end_poly, _, _) =
+                    let (body, body_end_poly, _, _, end_off) =
                         self.parse_seq(ops, pos, inner_state, false)?;
                     let fork_range = list_fork_range(&body);
                     state.push_slice(&results);
                     let out_stack = state.stack.clone();
                     out.push(AstNode::Loop {
                         blockty: *blockty,
+                        orig_off,
+                        end_off,
                         body,
                         fork_range,
                         in_stack,
@@ -1204,14 +1225,14 @@ impl<'m> TypeTracker<'m> {
                     let _ = state.pop()?; // condition i32
                     state.pop_n(params.len())?;
                     let then_init = ScopeState::new(params.clone());
-                    let (then_body, then_end_poly, _, saw_else) =
+                    let (then_body, then_end_poly, _, saw_else, then_term_off) =
                         self.parse_seq(ops, pos, then_init, true)?;
-                    let (else_body, else_end_poly, has_else) = if saw_else {
+                    let (else_body, else_end_poly, has_else, else_off, end_off) = if saw_else {
                         let else_init = ScopeState::new(params.clone());
-                        let (eb, ep, _, _) = self.parse_seq(ops, pos, else_init, false)?;
-                        (eb, ep, true)
+                        let (eb, ep, _, _, eo) = self.parse_seq(ops, pos, else_init, false)?;
+                        (eb, ep, true, Some(then_term_off), eo)
                     } else {
-                        (Vec::new(), false, false)
+                        (Vec::new(), false, false, None, then_term_off)
                     };
                     let then_range = list_fork_range(&then_body);
                     let else_range = list_fork_range(&else_body);
@@ -1220,6 +1241,9 @@ impl<'m> TypeTracker<'m> {
                     let out_stack = state.stack.clone();
                     out.push(AstNode::If {
                         blockty: *blockty,
+                        orig_off,
+                        else_off,
+                        end_off,
                         then_body,
                         else_body,
                         has_else,
@@ -1239,13 +1263,15 @@ impl<'m> TypeTracker<'m> {
                     let in_stack = state.stack.clone();
                     state.pop_n(params.len())?;
                     let inner_state = ScopeState::new(params.clone());
-                    let (body, body_end_poly, _, _) =
+                    let (body, body_end_poly, _, _, end_off) =
                         self.parse_seq(ops, pos, inner_state, false)?;
                     let fork_range = list_fork_range(&body);
                     state.push_slice(&results);
                     let out_stack = state.stack.clone();
                     out.push(AstNode::TryTable {
                         blockty: try_table.ty,
+                        orig_off,
+                        end_off,
                         catches: try_table.catches.clone(),
                         body,
                         fork_range,
@@ -1275,6 +1301,7 @@ impl<'m> TypeTracker<'m> {
                         op: Operator::Call {
                             function_index: mapped_callee,
                         },
+                        orig_off: Some(orig_off),
                         fork_site: Some(site),
                         in_stack,
                         out_stack: out_stack.clone(),
@@ -1286,6 +1313,7 @@ impl<'m> TypeTracker<'m> {
                     state.stack.clear();
                     out.push(AstNode::Instr {
                         op: Operator::Return,
+                        orig_off: None,
                         fork_site: None,
                         in_stack: out_stack,
                         out_stack: Vec::new(),
@@ -1311,6 +1339,7 @@ impl<'m> TypeTracker<'m> {
                                 type_index: *type_index,
                                 table_index: *table_index,
                             },
+                            orig_off: Some(orig_off),
                             fork_site: Some(site),
                             in_stack,
                             out_stack: out_stack.clone(),
@@ -1322,6 +1351,7 @@ impl<'m> TypeTracker<'m> {
                         state.stack.clear();
                         out.push(AstNode::Instr {
                             op: Operator::Return,
+                            orig_off: None,
                             fork_site: None,
                             in_stack: out_stack,
                             out_stack: Vec::new(),
@@ -1335,6 +1365,7 @@ impl<'m> TypeTracker<'m> {
                         state.stack.clear();
                         out.push(AstNode::Instr {
                             op: op.clone(),
+                            orig_off: Some(orig_off),
                             fork_site: None,
                             in_stack,
                             out_stack: Vec::new(),
@@ -1365,6 +1396,7 @@ impl<'m> TypeTracker<'m> {
                         op: Operator::Call {
                             function_index: mapped_callee,
                         },
+                        orig_off: Some(orig_off),
                         fork_site,
                         in_stack,
                         out_stack,
@@ -1394,6 +1426,7 @@ impl<'m> TypeTracker<'m> {
                             type_index: *type_index,
                             table_index: *table_index,
                         },
+                        orig_off: Some(orig_off),
                         fork_site,
                         in_stack,
                         out_stack,
@@ -1408,6 +1441,7 @@ impl<'m> TypeTracker<'m> {
                     let out_stack = state.stack.clone();
                     out.push(AstNode::Instr {
                         op: other.clone(),
+                        orig_off: Some(orig_off),
                         fork_site: None,
                         in_stack,
                         out_stack,
@@ -2021,6 +2055,7 @@ fn memarg_64(offset: u64, align: u32) -> MemArg {
 }
 
 type SavedEntry = (u32, ValType, u64);
+type EncodedFunc = (Function, Vec<(u64, u64)>);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct BorrowedLocal {
@@ -2031,6 +2066,53 @@ struct BorrowedLocal {
 
 fn local_indices(locs: &[BorrowedLocal]) -> Vec<u32> {
     locs.iter().map(|l| l.idx).collect()
+}
+
+/// Instruction buffer that records original code-section offsets alongside emitted instructions
+/// so DWARF offset tables can be remapped accurately after fork instrumentation.
+struct InstBuf<'m> {
+    instrs: Vec<Instruction<'m>>,
+    marks: Vec<(u64, usize)>,
+}
+
+impl<'m> InstBuf<'m> {
+    fn new() -> Self {
+        Self {
+            instrs: Vec::new(),
+            marks: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, inst: Instruction<'m>) {
+        self.instrs.push(inst);
+    }
+
+    fn mark(&mut self, orig_off: u64) {
+        self.marks.push((orig_off, self.instrs.len()));
+    }
+
+    fn encode_into(self, func: &mut Function) -> Vec<(u64, u64)> {
+        let mut inst_map = Vec::with_capacity(self.marks.len());
+        let mut mark_pos = 0_usize;
+        for (idx, inst) in self.instrs.iter().enumerate() {
+            let rel_off = u64::try_from(func.byte_len()).unwrap_or(u64::MAX);
+            while let Some(&(orig_off, target_idx)) = self.marks.get(mark_pos) {
+                if target_idx == idx {
+                    inst_map.push((orig_off, rel_off));
+                    mark_pos = mark_pos.saturating_add(1);
+                } else {
+                    break;
+                }
+            }
+            func.instruction(inst);
+        }
+        let end_off = u64::try_from(func.byte_len()).unwrap_or(u64::MAX);
+        while let Some(&(orig_off, _)) = self.marks.get(mark_pos) {
+            inst_map.push((orig_off, end_off));
+            mark_pos = mark_pos.saturating_add(1);
+        }
+        inst_map
+    }
 }
 
 struct FuncEmitter<'m> {
@@ -2207,12 +2289,12 @@ impl<'m> FuncEmitter<'m> {
         Ok((offset, entries))
     }
 
-    fn emit_compute_kb_addr(&self, out: &mut Vec<Instruction<'m>>) {
+    fn emit_compute_kb_addr(&self, out: &mut InstBuf<'m>) {
         out.push(Instruction::GlobalGet(self.kb_global));
         out.push(Instruction::LocalTee(self.kb_addr_local));
     }
 
-    fn emit_dummy_value(ty: ValType, out: &mut Vec<Instruction<'m>>) -> Result<(), PostlinkError> {
+    fn emit_dummy_value(ty: ValType, out: &mut InstBuf<'m>) -> Result<(), PostlinkError> {
         match ty {
             ValType::I32 => out.push(Instruction::I32Const(0)),
             ValType::I64 => out.push(Instruction::I64Const(0)),
@@ -2236,11 +2318,7 @@ impl<'m> FuncEmitter<'m> {
 
     /// Per-callsite O(1) unwind check: records `site_id` in `unwind_site_local` and branches
     /// to the shared per-function `$unwind_exit` epilogue block (`O(S + L)` instead of `O(S * L)`).
-    fn emit_unwind_branch(
-        &self,
-        site_id: u32,
-        out: &mut Vec<Instruction<'m>>,
-    ) -> Result<(), PostlinkError> {
+    fn emit_unwind_branch(&self, site_id: u32, out: &mut InstBuf<'m>) -> Result<(), PostlinkError> {
         // if (i32.load(kb + STATE_OFFSET) == STATE_UNWINDING)
         self.emit_compute_kb_addr(out);
         out.push(Instruction::I32Load(memarg_64(
@@ -2270,7 +2348,7 @@ impl<'m> FuncEmitter<'m> {
         &self,
         frame_bytes: u64,
         entries: &[(u32, ValType, u64)],
-        out: &mut Vec<Instruction<'m>>,
+        out: &mut InstBuf<'m>,
     ) -> Result<(), PostlinkError> {
         self.emit_compute_kb_addr(out);
         out.push(Instruction::I64Load(memarg_64(
@@ -2334,7 +2412,7 @@ impl<'m> FuncEmitter<'m> {
         &self,
         frame_bytes: u64,
         entries: &[(u32, ValType, u64)],
-        out: &mut Vec<Instruction<'m>>,
+        out: &mut InstBuf<'m>,
     ) -> Result<(), PostlinkError> {
         let frame_bytes_i64 =
             i64::try_from(frame_bytes).map_err(|_| PostlinkError::InvalidIndex("frame_bytes"))?;
@@ -2407,49 +2485,81 @@ impl<'m> FuncEmitter<'m> {
     fn emit_plain_nodes(
         &mut self,
         nodes: &[AstNode<'m>],
-        out: &mut Vec<Instruction<'m>>,
+        out: &mut InstBuf<'m>,
     ) -> Result<(), PostlinkError> {
         for node in nodes {
             match node {
-                AstNode::Instr { op, .. } => self.emit_plain_op(op, out)?,
-                AstNode::Block { blockty, body, .. } => {
+                AstNode::Instr { op, orig_off, .. } => {
+                    if let Some(off) = *orig_off {
+                        out.mark(off);
+                    }
+                    self.emit_plain_op(op, out)?;
+                }
+                AstNode::Block {
+                    blockty,
+                    orig_off,
+                    end_off,
+                    body,
+                    ..
+                } => {
+                    out.mark(*orig_off);
                     out.push(Instruction::Block(enc_blocktype(*blockty)?));
                     self.label_stack.push(true);
                     self.emit_plain_nodes(body, out)?;
                     let _ = self.label_stack.pop();
+                    out.mark(*end_off);
                     out.push(Instruction::End);
                 }
-                AstNode::Loop { blockty, body, .. } => {
+                AstNode::Loop {
+                    blockty,
+                    orig_off,
+                    end_off,
+                    body,
+                    ..
+                } => {
+                    out.mark(*orig_off);
                     out.push(Instruction::Loop(enc_blocktype(*blockty)?));
                     self.label_stack.push(true);
                     self.emit_plain_nodes(body, out)?;
                     let _ = self.label_stack.pop();
+                    out.mark(*end_off);
                     out.push(Instruction::End);
                 }
                 AstNode::If {
                     blockty,
+                    orig_off,
+                    else_off,
+                    end_off,
                     then_body,
                     else_body,
                     has_else,
                     ..
                 } => {
+                    out.mark(*orig_off);
                     out.push(Instruction::If(enc_blocktype(*blockty)?));
                     self.label_stack.push(true);
                     self.emit_plain_nodes(then_body, out)?;
                     if *has_else {
+                        if let Some(eo) = *else_off {
+                            out.mark(eo);
+                        }
                         out.push(Instruction::Else);
                         self.emit_plain_nodes(else_body, out)?;
                     }
                     let _ = self.label_stack.pop();
+                    out.mark(*end_off);
                     out.push(Instruction::End);
                 }
                 AstNode::TryTable {
                     blockty,
+                    orig_off,
+                    end_off,
                     catches,
                     body,
                     ..
                 } => {
                     let enc_catches = self.remap_catches(catches)?;
+                    out.mark(*orig_off);
                     out.push(Instruction::TryTable(
                         enc_blocktype(*blockty)?,
                         enc_catches.into(),
@@ -2457,6 +2567,7 @@ impl<'m> FuncEmitter<'m> {
                     self.label_stack.push(true);
                     self.emit_plain_nodes(body, out)?;
                     let _ = self.label_stack.pop();
+                    out.mark(*end_off);
                     out.push(Instruction::End);
                 }
             }
@@ -2488,11 +2599,7 @@ impl<'m> FuncEmitter<'m> {
         Ok(out)
     }
 
-    fn emit_plain_op(
-        &self,
-        op: &Operator<'m>,
-        out: &mut Vec<Instruction<'m>>,
-    ) -> Result<(), PostlinkError> {
+    fn emit_plain_op(&self, op: &Operator<'m>, out: &mut InstBuf<'m>) -> Result<(), PostlinkError> {
         match op {
             Operator::Br { relative_depth } => {
                 out.push(Instruction::Br(self.remap_depth(*relative_depth)?));
@@ -2521,7 +2628,7 @@ impl<'m> FuncEmitter<'m> {
         Ok(())
     }
 
-    fn emit_range_check(&self, lo: u32, hi: u32, out: &mut Vec<Instruction<'m>>) {
+    fn emit_range_check(&self, lo: u32, hi: u32, out: &mut InstBuf<'m>) {
         let lo_i32 = i32::try_from(lo).unwrap_or(i32::MAX);
         let hi_i32 = i32::try_from(hi).unwrap_or(i32::MAX);
         if lo == hi {
@@ -2545,16 +2652,18 @@ impl<'m> FuncEmitter<'m> {
         &mut self,
         nodes: &[AstNode<'m>],
         end_polymorphic: bool,
-    ) -> Result<Function, PostlinkError> {
+        func_end_off: u64,
+    ) -> Result<EncodedFunc, PostlinkError> {
         let mut plan = self.plan_scope(nodes, &[], end_polymorphic)?;
         let (frame_bytes, entries) = self.frame_layout()?;
 
-        let mut instrs: Vec<Instruction<'m>> = Vec::new();
+        let mut instrs = InstBuf::new();
         instrs.push(Instruction::Block(EncBlockType::Empty));
         self.label_stack.push(false); // index 1 = $unwind_exit
         self.emit_rewind_prologue(frame_bytes, &entries, &mut instrs)?;
         self.emit_planned_scope(&mut plan, &mut instrs)?;
         let _ = self.label_stack.pop();
+        instrs.mark(func_end_off);
         instrs.push(Instruction::Return);
         instrs.push(Instruction::End); // end $unwind_exit
         self.emit_unwind_epilogue(frame_bytes, &entries, &mut instrs)?;
@@ -2573,10 +2682,8 @@ impl<'m> FuncEmitter<'m> {
             local_decls.push((1, ty));
         }
         let mut func = Function::new(local_decls);
-        for inst in &instrs {
-            func.instruction(inst);
-        }
-        Ok(func)
+        let inst_map = instrs.encode_into(&mut func);
+        Ok((func, inst_map))
     }
 
     fn plan_scope(
@@ -2636,6 +2743,7 @@ impl<'m> FuncEmitter<'m> {
         match node {
             AstNode::Instr {
                 op,
+                orig_off,
                 fork_site: Some(site_id),
                 call_params,
                 call_results,
@@ -2697,6 +2805,7 @@ impl<'m> FuncEmitter<'m> {
                     before_indices,
                     PlannedStep::ForkCall {
                         op: op.clone(),
+                        orig_off: *orig_off,
                         site_id: *site_id,
                         arg_locals: arg_indices,
                         ret_locals: ret_indices,
@@ -2706,6 +2815,8 @@ impl<'m> FuncEmitter<'m> {
             }
             AstNode::Block {
                 blockty,
+                orig_off,
+                end_off,
                 body,
                 fork_range: Some((lo, hi)),
                 params,
@@ -2740,6 +2851,8 @@ impl<'m> FuncEmitter<'m> {
                     PlannedStep::ForkBlock {
                         kind: CompositeKind::Block,
                         blockty: *blockty,
+                        orig_off: *orig_off,
+                        end_off: *end_off,
                         catches: Vec::new(),
                         lo: *lo,
                         hi: *hi,
@@ -2753,6 +2866,8 @@ impl<'m> FuncEmitter<'m> {
             }
             AstNode::Loop {
                 blockty,
+                orig_off,
+                end_off,
                 body,
                 fork_range: Some((lo, hi)),
                 params,
@@ -2787,6 +2902,8 @@ impl<'m> FuncEmitter<'m> {
                     PlannedStep::ForkBlock {
                         kind: CompositeKind::Loop,
                         blockty: *blockty,
+                        orig_off: *orig_off,
+                        end_off: *end_off,
                         catches: Vec::new(),
                         lo: *lo,
                         hi: *hi,
@@ -2800,6 +2917,8 @@ impl<'m> FuncEmitter<'m> {
             }
             AstNode::TryTable {
                 blockty,
+                orig_off,
+                end_off,
                 catches,
                 body,
                 fork_range: Some((lo, hi)),
@@ -2835,6 +2954,8 @@ impl<'m> FuncEmitter<'m> {
                     PlannedStep::ForkBlock {
                         kind: CompositeKind::TryTable,
                         blockty: *blockty,
+                        orig_off: *orig_off,
+                        end_off: *end_off,
                         catches: catches.clone(),
                         lo: *lo,
                         hi: *hi,
@@ -2848,6 +2969,9 @@ impl<'m> FuncEmitter<'m> {
             }
             AstNode::If {
                 blockty,
+                orig_off,
+                else_off,
+                end_off,
                 then_body,
                 else_body,
                 has_else,
@@ -2912,6 +3036,9 @@ impl<'m> FuncEmitter<'m> {
                     before_indices,
                     PlannedStep::ForkIf {
                         blockty: *blockty,
+                        orig_off: *orig_off,
+                        else_off: *else_off,
+                        end_off: *end_off,
                         has_else: *has_else,
                         lo: *lo,
                         hi: *hi,
@@ -2936,7 +3063,7 @@ impl<'m> FuncEmitter<'m> {
     fn emit_planned_scope(
         &mut self,
         plan: &mut PlannedScope<'m>,
-        out: &mut Vec<Instruction<'m>>,
+        out: &mut InstBuf<'m>,
     ) -> Result<(), PostlinkError> {
         // Drain the scope's incoming parameters into their locals. During rewind they are
         // placeholder values and the locals are scratch, so storing them is harmless.
@@ -2973,6 +3100,7 @@ impl<'m> FuncEmitter<'m> {
                 }
                 PlannedStep::ForkCall {
                     op,
+                    orig_off,
                     site_id,
                     arg_locals,
                     ret_locals,
@@ -2992,6 +3120,9 @@ impl<'m> FuncEmitter<'m> {
                     for &loc in arg_locals.iter() {
                         out.push(Instruction::LocalGet(loc));
                     }
+                    if let Some(off) = *orig_off {
+                        out.mark(off);
+                    }
                     self.emit_plain_op(op, out)?;
                     for &loc in ret_locals.iter().rev() {
                         out.push(Instruction::LocalSet(loc));
@@ -3005,6 +3136,8 @@ impl<'m> FuncEmitter<'m> {
                 PlannedStep::ForkBlock {
                     kind,
                     blockty,
+                    orig_off,
+                    end_off,
                     catches,
                     lo,
                     hi,
@@ -3022,6 +3155,7 @@ impl<'m> FuncEmitter<'m> {
 
                     self.emit_push_block_params(params, block_in_locals, out)?;
 
+                    out.mark(*orig_off);
                     match kind {
                         CompositeKind::Block => {
                             out.push(Instruction::Block(enc_blocktype(*blockty)?));
@@ -3040,6 +3174,7 @@ impl<'m> FuncEmitter<'m> {
                     self.label_stack.push(true);
                     self.emit_planned_scope(inner, out)?;
                     let _ = self.label_stack.pop();
+                    out.mark(*end_off);
                     out.push(Instruction::End);
 
                     for &loc in res_locals.iter().rev() {
@@ -3051,6 +3186,9 @@ impl<'m> FuncEmitter<'m> {
                 }
                 PlannedStep::ForkIf {
                     blockty,
+                    orig_off,
+                    else_off,
+                    end_off,
                     has_else,
                     lo,
                     hi,
@@ -3084,6 +3222,7 @@ impl<'m> FuncEmitter<'m> {
                     }
                     out.push(Instruction::End);
 
+                    out.mark(*orig_off);
                     out.push(Instruction::If(enc_blocktype(*blockty)?));
                     self.label_stack.push(true);
                     match then_plan {
@@ -3095,6 +3234,9 @@ impl<'m> FuncEmitter<'m> {
                         }
                     }
                     if *has_else {
+                        if let Some(eo) = *else_off {
+                            out.mark(eo);
+                        }
                         out.push(Instruction::Else);
                         match else_plan {
                             IfBranchPlan::Fork(inner) => {
@@ -3106,6 +3248,7 @@ impl<'m> FuncEmitter<'m> {
                         }
                     }
                     let _ = self.label_stack.pop();
+                    out.mark(*end_off);
                     out.push(Instruction::End);
 
                     for &loc in res_locals.iter().rev() {
@@ -3130,7 +3273,7 @@ impl<'m> FuncEmitter<'m> {
         &self,
         params: &[ValType],
         block_in_locals: &[u32],
-        out: &mut Vec<Instruction<'m>>,
+        out: &mut InstBuf<'m>,
     ) -> Result<(), PostlinkError> {
         if params.is_empty() {
             return Ok(());
@@ -3176,6 +3319,7 @@ enum PlannedStep<'m> {
     },
     ForkCall {
         op: Operator<'m>,
+        orig_off: Option<u64>,
         site_id: u32,
         arg_locals: Vec<u32>,
         ret_locals: Vec<u32>,
@@ -3183,6 +3327,8 @@ enum PlannedStep<'m> {
     ForkBlock {
         kind: CompositeKind,
         blockty: BlockType,
+        orig_off: u64,
+        end_off: u64,
         catches: Vec<Catch>,
         lo: u32,
         hi: u32,
@@ -3193,6 +3339,9 @@ enum PlannedStep<'m> {
     },
     ForkIf {
         blockty: BlockType,
+        orig_off: u64,
+        else_off: Option<u64>,
+        end_off: u64,
         has_else: bool,
         lo: u32,
         hi: u32,
@@ -3244,6 +3393,8 @@ struct ForkRewriter<'m> {
     gate_map: Rc<GateMap>,
     plan: IndexPlan,
     index_map: IndexMap,
+    code_map: CodeOffsetMap,
+    raw_dwarf_sections: BTreeMap<String, Vec<u8>>,
 }
 
 impl<'m> Reencode for ForkRewriter<'m> {
@@ -3411,6 +3562,21 @@ impl<'m> Reencode for ForkRewriter<'m> {
         section: CodeSectionReader<'_>,
     ) -> Result<(), reencode::Error<Self::Error>> {
         let imp_count = self.info.num_imported_funcs();
+        let orig_code_start = section.range().start;
+        let orig_count = u64::from(section.count());
+        let tramp_count = u64::try_from(self.trampoline_list.len())
+            .map_err(|_| reencode::Error::UserError(PostlinkError::InvalidIndex("tramp count")))?;
+        let gate_count = u64::try_from(self.gates.len())
+            .map_err(|_| reencode::Error::UserError(PostlinkError::InvalidIndex("gate count")))?;
+        let total_funcs = orig_count
+            .checked_add(tramp_count)
+            .and_then(|n| n.checked_add(gate_count))
+            .ok_or(reencode::Error::UserError(PostlinkError::InvalidIndex(
+                "total code funcs",
+            )))?;
+        let mut new_cursor = uleb128_len(total_funcs);
+        let mut func_maps = Vec::with_capacity(self.info.defined_func_types.len());
+
         for (idx, body) in section.into_iter().enumerate() {
             let body = body?;
             let def_idx = u32::try_from(idx)
@@ -3421,15 +3587,44 @@ impl<'m> Reencode for ForkRewriter<'m> {
                     "func_idx",
                 )))?;
 
-            if !self.fork_funcs.contains(&func_idx) {
-                self.parse_function_body(code, body)?;
-                continue;
-            }
+            let orig_range = body.range();
+            let orig_start = orig_range.start.saturating_sub(orig_code_start);
+            let orig_end = orig_range.end.saturating_sub(orig_code_start);
 
-            let rewritten = self
-                .rewrite_defined_function(func_idx, body)
-                .map_err(reencode::Error::UserError)?;
-            code.function(&rewritten);
+            let (func, rel_insts) = if !self.fork_funcs.contains(&func_idx) {
+                self.reencode_untouched_function(body, orig_code_start)?
+            } else {
+                self.rewrite_defined_function(func_idx, body, orig_code_start)
+                    .map_err(reencode::Error::UserError)?
+            };
+
+            let body_len = u64::try_from(func.byte_len())
+                .map_err(|_| reencode::Error::UserError(PostlinkError::InvalidIndex("body_len")))?;
+            let new_start =
+                new_cursor
+                    .checked_add(uleb128_len(body_len))
+                    .ok_or(reencode::Error::UserError(PostlinkError::InvalidIndex(
+                        "new_start",
+                    )))?;
+            let new_end = new_start
+                .checked_add(body_len)
+                .ok_or(reencode::Error::UserError(PostlinkError::InvalidIndex(
+                    "new_end",
+                )))?;
+            new_cursor = new_end;
+
+            let insts = rel_insts
+                .into_iter()
+                .map(|(orig_off, rel_off)| (orig_off, new_start.saturating_add(rel_off)))
+                .collect();
+            func_maps.push(FuncCodeMap {
+                orig_start,
+                orig_end,
+                new_start,
+                new_end,
+                insts,
+            });
+            code.function(&func);
         }
 
         for &(import_func_idx, type_idx) in &self.trampoline_list {
@@ -3441,6 +3636,7 @@ impl<'m> Reencode for ForkRewriter<'m> {
         for gate in &self.gates {
             code.function(&Self::build_gate(gate));
         }
+        self.code_map = CodeOffsetMap::new(func_maps);
         Ok(())
     }
 
@@ -3450,9 +3646,15 @@ impl<'m> Reencode for ForkRewriter<'m> {
         section: CustomSectionReader<'_>,
     ) -> Result<(), reencode::Error<Self::Error>> {
         // The `name` section falls through to the default handling, which re-emits it through
-        // `parse_custom_name_subsection` above. Other custom sections, DWARF included, are
-        // copied byte for byte: code offsets inside DWARF are not updated.
+        // `parse_custom_name_subsection` above. `.debug_*` sections are buffered here and
+        // rewritten after the `Code` section finishes so all DWARF code offsets match the
+        // rewritten bodies.
         if section.name() == FORK_EXPORTS_SECTION_NAME {
+            return Ok(());
+        }
+        if is_dwarf_section(section.name()) {
+            self.raw_dwarf_sections
+                .insert(section.name().to_string(), section.data().to_vec());
             return Ok(());
         }
         if section.name() == TARGET_SECTION_NAME {
@@ -3539,11 +3741,38 @@ impl<'m> ForkRewriter<'m> {
         Ok(())
     }
 
+    fn reencode_untouched_function(
+        &mut self,
+        body: FunctionBody<'_>,
+        orig_code_start: u64,
+    ) -> Result<EncodedFunc, reencode::Error<PostlinkError>> {
+        let mut locals = Vec::new();
+        for decl in body.get_locals_reader()? {
+            let (count, ty) = decl?;
+            locals.push((count, self.val_type(ty)?));
+        }
+        let mut func = Function::new(locals);
+        let mut insts = Vec::new();
+        let mut ops = body.get_operators_reader()?;
+        while !ops.eof() {
+            let orig_off = ops.original_position().saturating_sub(orig_code_start);
+            let op = ops.read()?;
+            let new_rel = u64::try_from(func.byte_len()).map_err(|_| {
+                reencode::Error::UserError(PostlinkError::InvalidIndex("func byte_len"))
+            })?;
+            insts.push((orig_off, new_rel));
+            let inst = self.instruction(op)?;
+            func.instruction(&inst);
+        }
+        Ok((func, insts))
+    }
+
     fn rewrite_defined_function(
         &self,
         func_idx: u32,
         body: FunctionBody<'_>,
-    ) -> Result<Function, PostlinkError> {
+        orig_code_start: u64,
+    ) -> Result<EncodedFunc, PostlinkError> {
         let fty = self.info.func_type(func_idx)?.clone();
         let mut all_locals: Vec<ValType> = fty.params().to_vec();
         let locals_reader = body.get_locals_reader()?;
@@ -3557,7 +3786,10 @@ impl<'m> ForkRewriter<'m> {
         let mut ops = Vec::new();
         let mut ops_reader = body.get_operators_reader()?;
         while !ops_reader.eof() {
-            ops.push(ops_reader.read()?);
+            let orig_off = ops_reader
+                .original_position()
+                .saturating_sub(orig_code_start);
+            ops.push((orig_off, ops_reader.read()?));
         }
 
         let mut tracker = TypeTracker {
@@ -3568,7 +3800,7 @@ impl<'m> ForkRewriter<'m> {
             fork_indirect_sigs: self.fork_indirect_sigs,
             next_site_id: 1,
         };
-        let (ast, end_poly) = tracker.parse_body(&ops)?;
+        let (ast, end_poly, func_end_off) = tracker.parse_body(&ops)?;
         if list_fork_range(&ast).is_none() {
             // Unreachable dead call edge only; emit original body untouched via plain emitter.
             let mut emitter = FuncEmitter::new(
@@ -3584,13 +3816,12 @@ impl<'m> ForkRewriter<'m> {
                 decls.push((1, enc_valtype(ty)?));
             }
             let mut func = Function::new(decls);
-            let mut out = Vec::new();
+            let mut out = InstBuf::new();
             emitter.emit_plain_nodes(&ast, &mut out)?;
+            out.mark(func_end_off);
             out.push(Instruction::End);
-            for i in &out {
-                func.instruction(i);
-            }
-            return Ok(func);
+            let inst_map = out.encode_into(&mut func);
+            return Ok((func, inst_map));
         }
 
         let orig_declared_len = all_locals
@@ -3615,7 +3846,7 @@ impl<'m> ForkRewriter<'m> {
         debug_assert_eq!(emitter.added_locals.len(), orig_declared_len);
         emitter.added_locals.extend(synth_locals);
 
-        emitter.build_function(&ast, end_poly)
+        emitter.build_function(&ast, end_poly, func_end_off)
     }
 
     /// The gate of one signature (`docs/abi.md` section 12.1):
@@ -4144,12 +4375,25 @@ fn apply_rewrite(
         gate_map: Rc::new(gate_map),
         plan,
         index_map,
+        code_map: CodeOffsetMap::default(),
+        raw_dwarf_sections: BTreeMap::new(),
     };
 
     let mut out_mod = Module::new();
     rewriter
         .parse_core_module(&mut out_mod, Parser::new(0), wasm)
         .map_err(reencode_error)?;
+
+    if !rewriter.raw_dwarf_sections.is_empty() {
+        let rewritten_dwarf =
+            rewrite_dwarf_sections(&rewriter.raw_dwarf_sections, &rewriter.code_map)?;
+        for (name, data) in rewritten_dwarf {
+            out_mod.section(&CustomSection {
+                name: name.as_str().into(),
+                data: data.as_slice().into(),
+            });
+        }
+    }
 
     if instrument && info.has_dylink {
         let mut fork_exports_payload = String::new();
