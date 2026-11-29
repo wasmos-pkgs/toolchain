@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Publish built toolchain archives to GitHub Releases (with stamped installers) and GHCR OCI."""
+"""Publish built toolchain archives to a single GitHub Release (with unified SHA256SUMS.txt and stamped installers) and GHCR OCI."""
 
 from __future__ import annotations
 
@@ -35,9 +35,18 @@ def resolve_quintet() -> dict[str, str]:
     return latest
 
 
-def stamp_installers(tags: dict[str, str], out_dir: pathlib.Path) -> list[pathlib.Path]:
+def stamp_installers(release_tag: str, tags: dict[str, str], out_dir: pathlib.Path) -> list[pathlib.Path]:
     sh_text = (REPO_ROOT / "install.sh").read_text(encoding="utf-8")
     ps_text = (REPO_ROOT / "install.ps1").read_text(encoding="utf-8")
+
+    sh_text, n = re.subn(
+        r'^RELEASE_TAG="\$\{WASMOS_RELEASE_TAG:-[^}]+\}"',
+        f'RELEASE_TAG="${{WASMOS_RELEASE_TAG:-{release_tag}}}"',
+        sh_text,
+        flags=re.MULTILINE,
+    )
+    if n != 1:
+        raise SystemExit(f"Failed to stamp RELEASE_TAG in install.sh (matched {n})")
 
     for key, kind in (
         ("POSTLINK_TAG", "postlink"),
@@ -55,6 +64,14 @@ def stamp_installers(tags: dict[str, str], out_dir: pathlib.Path) -> list[pathli
         )
         if n != 1:
             raise SystemExit(f"Failed to stamp {key} in install.sh (matched {n})")
+
+    ps_text, n = re.subn(
+        r'(\[string\]\$Release\s*=\s*\$\(if\s*\(\$env:WASMOS_RELEASE_TAG\)\s*\{\s*\$env:WASMOS_RELEASE_TAG\s*\}\s*else\s*\{\s*")[^"]+("\s*\}\))',
+        rf'\g<1>{release_tag}\g<2>',
+        ps_text,
+    )
+    if n != 1:
+        raise SystemExit(f"Failed to stamp Release in install.ps1 (matched {n})")
 
     for var, env_key, kind in (
         ("PostlinkTag", "WASMOS_POSTLINK_TAG", "postlink"),
@@ -80,14 +97,14 @@ def stamp_installers(tags: dict[str, str], out_dir: pathlib.Path) -> list[pathli
     return [out_sh, out_ps]
 
 
-def load_existing_checksums(tag: str, tmp_dir: pathlib.Path) -> dict[str, str]:
-    """Fetch existing `<tag>-SHA256SUMS.txt` from GitHub Release so partial-host uploads preserve other hosts."""
-    sums_name = f"{tag}-SHA256SUMS.txt"
+def load_existing_checksums(release_tag: str, tmp_dir: pathlib.Path) -> dict[str, str]:
+    """Fetch existing `SHA256SUMS.txt` from GitHub Release so partial-host resumes preserve other assets."""
+    sums_name = "SHA256SUMS.txt"
     dst = tmp_dir / f"existing-{sums_name}"
     if dst.exists():
         dst.unlink()
     res = subprocess.run(
-        ["gh", "release", "download", tag, "--pattern", sums_name, "--output", str(dst)],
+        ["gh", "release", "download", release_tag, "--pattern", sums_name, "--output", str(dst)],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
@@ -101,8 +118,34 @@ def load_existing_checksums(tag: str, tmp_dir: pathlib.Path) -> dict[str, str]:
     return mapping
 
 
+def release_notes(release_tag: str, tags: dict[str, str]) -> str:
+    lines = [
+        f"WasmOS Toolchain `{release_tag}` (`wasm64-submilli-linux-musl`).",
+        "",
+        "### Included Components",
+    ]
+    for kind in ("postlink", "llvm", "musl", "libcxx", "rustc"):
+        if kind in tags:
+            lines.append(f"- `{kind}`: `{tags[kind]}`")
+    lines.extend([
+        "",
+        "### Quick Install",
+        "```sh",
+        f"curl -fsSL https://github.com/wasmos-pkgs/toolchain/releases/download/{release_tag}/install.sh | sh",
+        "```",
+    ])
+    return "\n".join(lines) + "\n"
+
+
 def main() -> None:
     releases = json.loads(os.environ["RELEASES_JSON"])
+    release_tag = os.environ.get("RELEASE_TAG", "").strip()
+    if not release_tag:
+        raise SystemExit(
+            "RELEASE_TAG is required to publish a unified toolchain GitHub Release "
+            "(push a version tag like '0.2.0' or specify release_tag in workflow_dispatch)."
+        )
+
     job_results = {
         "postlink": os.environ.get("RES_POSTLINK", ""),
         "postlink-wasm64": os.environ.get("RES_POSTLINK_WASM64", ""),
@@ -118,12 +161,15 @@ def main() -> None:
     org = os.environ["WASMOS_OCI_ORG"]
 
     tags = resolve_quintet()
-    installer_assets = stamp_installers(tags, dist)
+    installer_assets = stamp_installers(release_tag, tags, dist)
+
+    # Collect all artifacts from succeeded tool jobs along with their OCI metadata.
+    all_files: list[pathlib.Path] = []
+    oci_uploads: list[tuple[dict[str, object], pathlib.Path]] = []
 
     for rel in releases:
-        name = rel["name"]
-        tag = rel["tag"]
-        desc = rel["description"]
+        name = str(rel["name"])
+        tag = str(rel["tag"])
 
         native_ok = job_results.get(name) == "success"
         wasm64_ok = job_results.get(f"{name}-wasm64") == "success"
@@ -139,84 +185,86 @@ def main() -> None:
             dev_prefix = tag.replace("llvm-", "llvm-dev-", 1)
             candidates.extend(sorted(dist.glob(f"{dev_prefix}-*.tar.zst")))
 
-        files: list[pathlib.Path] = []
         for f in candidates:
             is_w64 = f.name.endswith("-linux-wasm64.tar.zst")
-            if is_w64 and wasm64_ok:
-                files.append(f)
-            elif (not is_w64) and native_ok:
-                files.append(f)
+            if (is_w64 and wasm64_ok) or ((not is_w64) and native_ok):
+                all_files.append(f)
+                oci_uploads.append((rel, f))
 
-        if not files:
-            print(f"No artifacts found for {tag}, skipping", flush=True)
-            continue
+    if not all_files:
+        print(f"No artifacts found for release {release_tag}, skipping", flush=True)
+        return
 
-        exists = subprocess.run(
-            ["gh", "release", "view", tag],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+    exists = subprocess.run(
+        ["gh", "release", "view", release_tag],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    checksums = load_existing_checksums(release_tag, dist) if exists.returncode == 0 else {}
+    collisions = [f.name for f in all_files if f.name in checksums]
+    if collisions and not allow_overwrite:
+        raise SystemExit(
+            f"Immutable release policy: release '{release_tag}' already contains assets {collisions}. "
+            f"Cut a new toolchain release tag instead of overwriting published assets."
         )
-        checksums = load_existing_checksums(tag, dist) if exists.returncode == 0 else {}
-        collisions = [f.name for f in files if f.name in checksums]
-        if collisions and not allow_overwrite:
-            raise SystemExit(
-                f"Immutable release policy: release '{tag}' already contains assets {collisions}. "
-                f"Bump rev (or abi) in {rel['tool']}/tool.toml to publish a new immutable release."
-            )
-        for f in files:
-            checksums[f.name] = hashlib.sha256(f.read_bytes()).hexdigest()
+    for f in all_files:
+        checksums[f.name] = hashlib.sha256(f.read_bytes()).hexdigest()
 
-        sums_file = dist / f"{tag}-SHA256SUMS.txt"
-        sums_file.write_text(
-            "\n".join(f"{checksums[fname]}  {fname}" for fname in sorted(checksums)) + "\n",
-            encoding="utf-8",
+    sums_file = dist / "SHA256SUMS.txt"
+    sums_file.write_text(
+        "\n".join(f"{checksums[fname]}  {fname}" for fname in sorted(checksums)) + "\n",
+        encoding="utf-8",
+    )
+
+    release_assets = [*all_files, sums_file, *installer_assets]
+
+    if exists.returncode != 0:
+        subprocess.run(
+            [
+                "gh", "release", "create", release_tag,
+                "--title", f"WasmOS Toolchain {release_tag}",
+                "--notes", release_notes(release_tag, tags),
+                *(str(f) for f in release_assets),
+            ],
+            check=True,
+        )
+    else:
+        subprocess.run(
+            ["gh", "release", "upload", release_tag, "--clobber", *(str(f) for f in release_assets)],
+            check=True,
         )
 
-        release_assets = [*files, sums_file, *installer_assets]
-
-        if exists.returncode != 0:
-            subprocess.run(
-                [
-                    "gh", "release", "create", tag,
-                    "--title", tag,
-                    "--notes", desc,
-                    *(str(f) for f in release_assets),
-                ],
-                check=True,
-            )
-        else:
-            subprocess.run(
-                ["gh", "release", "upload", tag, "--clobber", *(str(f) for f in release_assets)],
-                check=True,
-            )
-
-        for f in files:
-            stem = f.name[: -len(".tar.zst")]
-            suffix = stem.split(f"{tag}-", 1)[-1] if stem.startswith(f"{tag}-") else stem
-            repo_name = f"{org}/toolchain-{name}"
-            if stem.startswith("llvm-dev-"):
-                repo_name = f"{org}/toolchain-llvm-dev"
-                suffix = stem.split(f"{tag.replace('llvm-', 'llvm-dev-', 1)}-", 1)[-1]
-            os_name, arch = ("linux", "wasm64") if suffix == "wasm64" else suffix.split("-", 1)
-            oci_tag = f"{tag}-{suffix}"
-            oci_ann = {
-                "org.opencontainers.image.version": tag,
-                "org.opencontainers.image.description": desc,
-            }
-            if "abi" in rel:
-                oci_ann["org.wasmos.abi"] = str(rel["abi"])
-            if "rev" in rel:
-                oci_ann["org.wasmos.tool.rev"] = str(rel["rev"])
-            if rel.get("abi_tag"):
-                oci_ann["org.wasmos.abi.tag"] = str(rel["abi_tag"])
-            oci.push_oci_archive(
-                repo_name,
-                [oci_tag],
-                f,
-                arch=arch,
-                os_name=os_name,
-                annotations=oci_ann,
-            )
+    for rel, f in oci_uploads:
+        name = str(rel["name"])
+        tag = str(rel["tag"])
+        desc = str(rel.get("description", ""))
+        stem = f.name[: -len(".tar.zst")]
+        suffix = stem.split(f"{tag}-", 1)[-1] if stem.startswith(f"{tag}-") else stem
+        repo_name = f"{org}/toolchain-{name}"
+        if stem.startswith("llvm-dev-"):
+            repo_name = f"{org}/toolchain-llvm-dev"
+            suffix = stem.split(f"{tag.replace('llvm-', 'llvm-dev-', 1)}-", 1)[-1]
+        os_name, arch = ("linux", "wasm64") if suffix == "wasm64" else suffix.split("-", 1)
+        oci_tag = f"{tag}-{suffix}"
+        oci_ann = {
+            "org.opencontainers.image.version": tag,
+            "org.opencontainers.image.description": desc,
+            "org.wasmos.toolchain.release": release_tag,
+        }
+        if "abi" in rel:
+            oci_ann["org.wasmos.abi"] = str(rel["abi"])
+        if "rev" in rel:
+            oci_ann["org.wasmos.tool.rev"] = str(rel["rev"])
+        if rel.get("abi_tag"):
+            oci_ann["org.wasmos.abi.tag"] = str(rel["abi_tag"])
+        oci.push_oci_archive(
+            repo_name,
+            [oci_tag],
+            f,
+            arch=arch,
+            os_name=os_name,
+            annotations=oci_ann,
+        )
 
 
 if __name__ == "__main__":

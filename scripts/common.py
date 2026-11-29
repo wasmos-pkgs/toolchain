@@ -176,14 +176,29 @@ def fetch_tool_artifact(
     cache_dir.mkdir(parents=True, exist_ok=True)
     cached = cache_dir / asset_name
     if not cached.is_file():
-        url = f"https://github.com/{repo}/releases/download/{tag}/{asset_name}"
-        print(f"Downloading {url}", flush=True)
-        req = urllib.request.Request(url)
+        release_tag = os.environ.get("WASMOS_RELEASE_TAG", "").strip()
+        candidate_urls: list[str] = []
+        if release_tag:
+            candidate_urls.append(f"https://github.com/{repo}/releases/download/{release_tag}/{asset_name}")
+        candidate_urls.append(f"https://github.com/{repo}/releases/latest/download/{asset_name}")
+        candidate_urls.append(f"https://github.com/{repo}/releases/download/{tag}/{asset_name}")
         tok = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or ""
-        if tok:
-            req.add_header("Authorization", f"Bearer {tok}")
-        with urllib.request.urlopen(req, timeout=300) as resp, cached.open("wb") as f:
-            shutil.copyfileobj(resp, f)
+        last_err: Exception | None = None
+        for url in candidate_urls:
+            print(f"Downloading {url}", flush=True)
+            req = urllib.request.Request(url)
+            if tok:
+                req.add_header("Authorization", f"Bearer {tok}")
+            try:
+                with urllib.request.urlopen(req, timeout=300) as resp, cached.open("wb") as f:
+                    shutil.copyfileobj(resp, f)
+                last_err = None
+                break
+            except Exception as exc:
+                last_err = exc
+                cached.unlink(missing_ok=True)
+        if last_err is not None:
+            raise last_err
     print(f"Extracting {cached} -> {dest_dir}", flush=True)
     extract_tar_zst(cached, dest_dir)
 

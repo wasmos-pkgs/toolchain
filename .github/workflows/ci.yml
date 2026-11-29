@@ -28,9 +28,13 @@ on:
         type: boolean
         default: true
       publish:
-        description: "Publish immutable GitHub Releases and GHCR OCI artifacts (never auto-published on push to main)"
+        description: "Publish immutable GitHub Release and GHCR OCI artifacts (never auto-published on push to main)"
         type: boolean
         default: false
+      release_tag:
+        description: "GitHub Release tag for publishing (defaults to git tag name when dispatched on a tag, e.g. '0.2.0')"
+        type: string
+        default: ""
 
 permissions:
   contents: write
@@ -58,6 +62,7 @@ jobs:
       rustc_wasm64_matrix: ${{ steps.plan.outputs.rustc_wasm64_matrix }}
       releases: ${{ steps.plan.outputs.releases }}
       should_push: ${{ steps.mode.outputs.should_push }}
+      release_tag: ${{ steps.mode.outputs.release_tag }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -65,6 +70,11 @@ jobs:
 
       - id: mode
         run: |
+          REL_TAG="${{ inputs.release_tag }}"
+          if [[ -z "$REL_TAG" && "${{ github.ref_type }}" == "tag" ]]; then
+            REL_TAG="${{ github.ref_name }}"
+          fi
+          echo "release_tag=${REL_TAG}" >> "$GITHUB_OUTPUT"
           if [[ "${{ github.event_name }}" == "push" && "${{ github.ref_type }}" == "tag" ]]; then
             echo "should_push=true" >> "$GITHUB_OUTPUT"
           elif [[ "${{ github.event_name }}" == "workflow_dispatch" && "${{ inputs.publish }}" == "true" ]]; then
@@ -253,6 +263,7 @@ jobs:
       - name: Build ${{ matrix.tool }} (wasm64)
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          WASMOS_RELEASE_TAG: ${{ needs.plan.outputs.release_tag }}
         run: |
           DEPS_FLAG=""
           if [[ -d deps-dist ]]; then DEPS_FLAG="--deps-dir deps-dist"; fi
@@ -305,6 +316,7 @@ jobs:
       - name: Build ${{ matrix.tool }} (wasm64)
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          WASMOS_RELEASE_TAG: ${{ needs.plan.outputs.release_tag }}
         run: |
           DEPS_FLAG=""
           if [[ -d deps-dist ]]; then DEPS_FLAG="--deps-dir deps-dist"; fi
@@ -378,6 +390,7 @@ jobs:
         shell: bash
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          WASMOS_RELEASE_TAG: ${{ needs.plan.outputs.release_tag }}
         run: |
           DEPS_FLAG=""
           if [[ -d deps-dist ]]; then DEPS_FLAG="--deps-dir deps-dist"; fi
@@ -388,6 +401,7 @@ jobs:
         shell: pwsh
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          WASMOS_RELEASE_TAG: ${{ needs.plan.outputs.release_tag }}
         run: |
           $argsList = @("${{ matrix.tool }}/build.py", "--dist-dir", "dist")
           if (Test-Path "deps-dist") { $argsList += @("--deps-dir", "deps-dist") }
@@ -433,6 +447,7 @@ jobs:
       - name: Build ${{ matrix.tool }} (linux-wasm64)
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          WASMOS_RELEASE_TAG: ${{ needs.plan.outputs.release_tag }}
         run: |
           DEPS_FLAG=""
           if [[ -d deps-dist ]]; then DEPS_FLAG="--deps-dir deps-dist"; fi
@@ -491,6 +506,7 @@ jobs:
       - name: Build ${{ matrix.tool }} (linux-wasm64)
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          WASMOS_RELEASE_TAG: ${{ needs.plan.outputs.release_tag }}
           CCACHE_DIR: ${{ github.workspace }}/.ccache
           CCACHE_MAXSIZE: 4G
         run: |
@@ -558,6 +574,7 @@ jobs:
       - name: Build ${{ matrix.tool }} (linux-wasm64)
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          WASMOS_RELEASE_TAG: ${{ needs.plan.outputs.release_tag }}
         run: |
           DEPS_FLAG=""
           if [[ -d deps-dist ]]; then DEPS_FLAG="--deps-dir deps-dist"; fi
@@ -590,8 +607,9 @@ jobs:
       - name: Ensure zstd is installed
         run: command -v zstd >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y --no-install-recommends zstd)
 
-      - name: Publish immutable GitHub Releases and GHCR OCI artifacts
+      - name: Publish immutable GitHub Release and GHCR OCI artifacts
         env:
+          RELEASE_TAG: ${{ needs.plan.outputs.release_tag }}
           RELEASES_JSON: ${{ needs.plan.outputs.releases }}
           RES_POSTLINK: ${{ needs.postlink.result }}
           RES_POSTLINK_WASM64: ${{ needs.postlink-wasm64.result }}

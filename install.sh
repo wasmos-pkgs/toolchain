@@ -7,6 +7,7 @@
 set -eu
 
 REPO="${WASMOS_TOOLCHAIN_REPO:-wasmos-pkgs/toolchain}"
+RELEASE_TAG="${WASMOS_RELEASE_TAG:-0.2.0}"
 PREFIX="${WASMOS_TOOLCHAIN_DIR:-$HOME/.wasmos/toolchain}"
 RUSTUP_NAME="${WASMOS_RUSTUP_NAME:-wasmos}"
 LINK_RUSTUP=1
@@ -31,6 +32,10 @@ while [ "$#" -gt 0 ]; do
             REPO="$2"
             shift 2
             ;;
+        --release)
+            RELEASE_TAG="$2"
+            shift 2
+            ;;
         --no-rustup)
             LINK_RUSTUP=0
             shift
@@ -43,6 +48,7 @@ Options:
   --prefix DIR    Install prefix (default: \$HOME/.wasmos/toolchain)
   --name NAME     rustup linked toolchain name (default: wasmos)
   --repo OWNER/R  GitHub repository (default: wasmos-pkgs/toolchain)
+  --release TAG   GitHub Release tag (default: ${RELEASE_TAG})
   --no-rustup     Do not run \`rustup toolchain link\`
 EOF
             exit 0
@@ -105,21 +111,24 @@ sha256_file() {
 }
 
 download_and_verify() {
-    tag="$1"
-    asset="$2"
-    out_dir="$3"
+    asset="$1"
+    out_dir="$2"
 
-    base="https://github.com/${REPO}/releases/download/${tag}"
-    sums="${TMPDIR_WORK}/${tag}-SHA256SUMS.txt"
+    base="https://github.com/${REPO}/releases/download/${RELEASE_TAG}"
+    sums="${TMPDIR_WORK}/SHA256SUMS.txt"
     archive="${TMPDIR_WORK}/${asset}"
 
-    echo "==> Downloading ${asset} (${tag})"
-    curl -fsSL "${base}/${tag}-SHA256SUMS.txt" -o "$sums"
+    if [ ! -f "$sums" ]; then
+        echo "==> Downloading SHA256SUMS.txt (${RELEASE_TAG})"
+        curl -fsSL "${base}/SHA256SUMS.txt" -o "$sums"
+    fi
+
+    echo "==> Downloading ${asset} (${RELEASE_TAG})"
     curl -fSL --progress-bar "${base}/${asset}" -o "$archive"
 
     expected="$(awk -v name="$asset" '$2 == name { print $1 }' "$sums")"
     if [ -z "$expected" ]; then
-        echo "Error: ${asset} not listed in ${tag}-SHA256SUMS.txt" >&2
+        echo "Error: ${asset} not listed in SHA256SUMS.txt (${RELEASE_TAG})" >&2
         exit 1
     fi
     actual="$(sha256_file "$archive")"
@@ -141,16 +150,16 @@ HOST="$(detect_host)"
 TMPDIR_WORK="$(mktemp -d)"
 trap 'rm -rf "$TMPDIR_WORK"' EXIT INT TERM
 
-echo "Installing WasmOS toolchain for ${HOST} into ${PREFIX}"
+echo "Installing WasmOS toolchain ${RELEASE_TAG} for ${HOST} into ${PREFIX}"
 
 STAGE="${TMPDIR_WORK}/stage"
 mkdir -p "$STAGE/rustc"
 
-download_and_verify "$POSTLINK_TAG" "${POSTLINK_TAG}-${HOST}.tar.zst" "$STAGE"
-download_and_verify "$LLVM_TAG"     "${LLVM_TAG}-${HOST}.tar.zst"     "$STAGE"
-download_and_verify "$MUSL_TAG"     "${MUSL_TAG}-wasm64.tar.zst"      "$STAGE"
-download_and_verify "$LIBCXX_TAG"   "${LIBCXX_TAG}-wasm64.tar.zst"    "$STAGE"
-download_and_verify "$RUSTC_TAG"    "${RUSTC_TAG}-${HOST}.tar.zst"    "$STAGE/rustc"
+download_and_verify "${POSTLINK_TAG}-${HOST}.tar.zst" "$STAGE"
+download_and_verify "${LLVM_TAG}-${HOST}.tar.zst"     "$STAGE"
+download_and_verify "${MUSL_TAG}-wasm64.tar.zst"      "$STAGE"
+download_and_verify "${LIBCXX_TAG}-wasm64.tar.zst"    "$STAGE"
+download_and_verify "${RUSTC_TAG}-${HOST}.tar.zst"    "$STAGE/rustc"
 
 # Place wasmos-postlink beside clang so Clang locates it via GetProgramPath
 cp "$STAGE/bin/wasmos-postlink" "$STAGE/llvm/bin/wasmos-postlink"

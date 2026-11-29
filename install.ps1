@@ -9,12 +9,14 @@ param(
     [string]$Prefix = $(if ($env:WASMOS_TOOLCHAIN_DIR) { $env:WASMOS_TOOLCHAIN_DIR } else { Join-Path $env:USERPROFILE ".wasmos\toolchain" }),
     [string]$RustupName = $(if ($env:WASMOS_RUSTUP_NAME) { $env:WASMOS_RUSTUP_NAME } else { "wasmos" }),
     [string]$Repo = $(if ($env:WASMOS_TOOLCHAIN_REPO) { $env:WASMOS_TOOLCHAIN_REPO } else { "wasmos-pkgs/toolchain" }),
+    [string]$Release = $(if ($env:WASMOS_RELEASE_TAG) { $env:WASMOS_RELEASE_TAG } else { "0.2.0" }),
     [switch]$NoRustup
 )
 
 $ErrorActionPreference = "Stop"
 
 $HostId = "windows-amd64"
+$ReleaseTag  = $Release
 $PostlinkTag = if ($env:WASMOS_POSTLINK_TAG) { $env:WASMOS_POSTLINK_TAG } else { "postlink-0.1.0-abi2-r0" }
 $LlvmTag     = if ($env:WASMOS_LLVM_TAG)     { $env:WASMOS_LLVM_TAG }     else { "llvm-21.1.8-abi2-r0" }
 $MuslTag     = if ($env:WASMOS_MUSL_TAG)     { $env:WASMOS_MUSL_TAG }     else { "musl-1.2.5-abi2-r0" }
@@ -49,13 +51,17 @@ function Expand-TarZst([string]$ArchivePath, [string]$DestDir) {
     }
 }
 
-function Download-And-Verify([string]$Tag, [string]$Asset, [string]$OutDir) {
-    $Base = "https://github.com/$Repo/releases/download/$Tag"
-    $SumsPath = Join-Path $TmpWork "$Tag-SHA256SUMS.txt"
+function Download-And-Verify([string]$Asset, [string]$OutDir) {
+    $Base = "https://github.com/$Repo/releases/download/$ReleaseTag"
+    $SumsPath = Join-Path $TmpWork "SHA256SUMS.txt"
     $ArchivePath = Join-Path $TmpWork $Asset
 
-    Write-Host "==> Downloading $Asset ($Tag)"
-    Invoke-WebRequest -Uri "$Base/$Tag-SHA256SUMS.txt" -OutFile $SumsPath -UseBasicParsing
+    if (-not (Test-Path $SumsPath)) {
+        Write-Host "==> Downloading SHA256SUMS.txt ($ReleaseTag)"
+        Invoke-WebRequest -Uri "$Base/SHA256SUMS.txt" -OutFile $SumsPath -UseBasicParsing
+    }
+
+    Write-Host "==> Downloading $Asset ($ReleaseTag)"
     Invoke-WebRequest -Uri "$Base/$Asset" -OutFile $ArchivePath -UseBasicParsing
 
     $Expected = $null
@@ -67,7 +73,7 @@ function Download-And-Verify([string]$Tag, [string]$Asset, [string]$OutDir) {
         }
     }
     if (-not $Expected) {
-        throw "$Asset not listed in $Tag-SHA256SUMS.txt"
+        throw "$Asset not listed in SHA256SUMS.txt ($ReleaseTag)"
     }
     $Actual = (Get-FileHash -Path $ArchivePath -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($Actual -ne $Expected) {
@@ -79,12 +85,12 @@ function Download-And-Verify([string]$Tag, [string]$Asset, [string]$OutDir) {
 }
 
 try {
-    Write-Host "Installing WasmOS toolchain for $HostId into $Prefix"
-    Download-And-Verify $PostlinkTag "$PostlinkTag-$HostId.tar.zst" $Stage
-    Download-And-Verify $LlvmTag     "$LlvmTag-$HostId.tar.zst"     $Stage
-    Download-And-Verify $MuslTag     "$MuslTag-wasm64.tar.zst"      $Stage
-    Download-And-Verify $LibcxxTag   "$LibcxxTag-wasm64.tar.zst"    $Stage
-    Download-And-Verify $RustcTag    "$RustcTag-$HostId.tar.zst"    (Join-Path $Stage "rustc")
+    Write-Host "Installing WasmOS toolchain $ReleaseTag for $HostId into $Prefix"
+    Download-And-Verify "$PostlinkTag-$HostId.tar.zst" $Stage
+    Download-And-Verify "$LlvmTag-$HostId.tar.zst"     $Stage
+    Download-And-Verify "$MuslTag-wasm64.tar.zst"      $Stage
+    Download-And-Verify "$LibcxxTag-wasm64.tar.zst"    $Stage
+    Download-And-Verify "$RustcTag-$HostId.tar.zst"    (Join-Path $Stage "rustc")
 
     # Place wasmos-postlink.exe beside clang.exe
     Copy-Item -Force (Join-Path $Stage "bin\wasmos-postlink.exe") (Join-Path $Stage "llvm\bin\wasmos-postlink.exe")
