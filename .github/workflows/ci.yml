@@ -240,7 +240,7 @@ jobs:
 
   musl:
     needs: [plan, postlink, llvm]
-    if: always() && needs.plan.outputs.musl_matrix != '[]' && (needs.postlink.result == 'success' || needs.postlink.result == 'skipped') && (needs.llvm.result == 'success' || needs.llvm.result == 'skipped')
+    if: always() && !cancelled() && needs.plan.outputs.musl_matrix != '[]' && (needs.postlink.result == 'success' || needs.postlink.result == 'skipped') && (needs.llvm.result == 'success' || needs.llvm.result == 'skipped')
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -285,7 +285,7 @@ jobs:
 
   libcxx:
     needs: [plan, postlink, llvm, musl]
-    if: always() && needs.plan.outputs.libcxx_matrix != '[]' && (needs.postlink.result == 'success' || needs.postlink.result == 'skipped') && (needs.llvm.result == 'success' || needs.llvm.result == 'skipped') && (needs.musl.result == 'success' || needs.musl.result == 'skipped')
+    if: always() && !cancelled() && needs.plan.outputs.libcxx_matrix != '[]' && (needs.postlink.result == 'success' || needs.postlink.result == 'skipped') && (needs.llvm.result == 'success' || needs.llvm.result == 'skipped') && (needs.musl.result == 'success' || needs.musl.result == 'skipped')
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -331,7 +331,7 @@ jobs:
 
   rustc:
     needs: [plan, postlink, llvm, musl]
-    if: always() && needs.plan.outputs.rustc_matrix != '[]' && (needs.postlink.result == 'success' || needs.postlink.result == 'skipped') && (needs.llvm.result == 'success' || needs.llvm.result == 'skipped') && (needs.musl.result == 'success' || needs.musl.result == 'skipped')
+    if: always() && !cancelled() && needs.plan.outputs.rustc_matrix != '[]' && (needs.postlink.result == 'success' || needs.postlink.result == 'skipped') && (needs.llvm.result == 'success' || needs.llvm.result == 'skipped') && (needs.musl.result == 'success' || needs.musl.result == 'skipped')
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -416,7 +416,7 @@ jobs:
 
   postlink-wasm64:
     needs: [plan, postlink, llvm, musl, rustc]
-    if: always() && needs.plan.outputs.postlink_wasm64_matrix != '[]' && (needs.postlink.result == 'success' || needs.postlink.result == 'skipped') && (needs.llvm.result == 'success' || needs.llvm.result == 'skipped') && (needs.musl.result == 'success' || needs.musl.result == 'skipped') && (needs.rustc.result == 'success' || needs.rustc.result == 'skipped')
+    if: always() && !cancelled() && needs.plan.outputs.postlink_wasm64_matrix != '[]' && (needs.postlink.result == 'success' || needs.postlink.result == 'skipped') && (needs.llvm.result == 'success' || needs.llvm.result == 'skipped') && (needs.musl.result == 'success' || needs.musl.result == 'skipped') && (needs.rustc.result == 'success' || needs.rustc.result == 'skipped')
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -462,7 +462,7 @@ jobs:
 
   llvm-wasm64:
     needs: [plan, postlink, llvm, musl, libcxx]
-    if: always() && needs.plan.outputs.llvm_wasm64_matrix != '[]' && (needs.postlink.result == 'success' || needs.postlink.result == 'skipped') && (needs.llvm.result == 'success' || needs.llvm.result == 'skipped') && (needs.musl.result == 'success' || needs.musl.result == 'skipped') && (needs.libcxx.result == 'success' || needs.libcxx.result == 'skipped')
+    if: always() && !cancelled() && needs.plan.outputs.llvm_wasm64_matrix != '[]' && (needs.postlink.result == 'success' || needs.postlink.result == 'skipped') && (needs.llvm.result == 'success' || needs.llvm.result == 'skipped') && (needs.musl.result == 'success' || needs.musl.result == 'skipped') && (needs.libcxx.result == 'success' || needs.libcxx.result == 'skipped')
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -532,7 +532,7 @@ jobs:
 
   rustc-wasm64:
     needs: [plan, postlink, llvm, musl, libcxx, rustc, llvm-wasm64]
-    if: always() && needs.plan.outputs.rustc_wasm64_matrix != '[]' && (needs.postlink.result == 'success' || needs.postlink.result == 'skipped') && (needs.llvm.result == 'success' || needs.llvm.result == 'skipped') && (needs.musl.result == 'success' || needs.musl.result == 'skipped') && (needs.libcxx.result == 'success' || needs.libcxx.result == 'skipped') && (needs.rustc.result == 'success' || needs.rustc.result == 'skipped') && (needs.llvm-wasm64.result == 'success' || needs.llvm-wasm64.result == 'skipped')
+    if: always() && !cancelled() && needs.plan.outputs.rustc_wasm64_matrix != '[]' && (needs.postlink.result == 'success' || needs.postlink.result == 'skipped') && (needs.llvm.result == 'success' || needs.llvm.result == 'skipped') && (needs.musl.result == 'success' || needs.musl.result == 'skipped') && (needs.libcxx.result == 'success' || needs.libcxx.result == 'skipped') && (needs.rustc.result == 'success' || needs.rustc.result == 'skipped') && (needs.llvm-wasm64.result == 'success' || needs.llvm-wasm64.result == 'skipped')
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -590,9 +590,18 @@ jobs:
   publish-releases:
     needs: [plan, postlink, llvm, musl, libcxx, rustc, postlink-wasm64, llvm-wasm64, rustc-wasm64]
     if: |
-      always() &&
+      always() && !cancelled() &&
       needs.plan.outputs.should_push == 'true' &&
       needs.plan.outputs.releases != '[]' &&
+      needs.plan.result == 'success' &&
+      (needs.postlink.result == 'success' || needs.postlink.result == 'skipped') &&
+      (needs.llvm.result == 'success' || needs.llvm.result == 'skipped') &&
+      (needs.musl.result == 'success' || needs.musl.result == 'skipped') &&
+      (needs.libcxx.result == 'success' || needs.libcxx.result == 'skipped') &&
+      (needs.rustc.result == 'success' || needs.rustc.result == 'skipped') &&
+      (needs.postlink-wasm64.result == 'success' || needs.postlink-wasm64.result == 'skipped') &&
+      (needs.llvm-wasm64.result == 'success' || needs.llvm-wasm64.result == 'skipped') &&
+      (needs.rustc-wasm64.result == 'success' || needs.rustc-wasm64.result == 'skipped') &&
       (needs.postlink.result == 'success' || needs.llvm.result == 'success' || needs.musl.result == 'success' || needs.libcxx.result == 'success' || needs.rustc.result == 'success' || needs.postlink-wasm64.result == 'success' || needs.llvm-wasm64.result == 'success' || needs.rustc-wasm64.result == 'success')
     runs-on: ubuntu-latest
     steps:

@@ -156,6 +156,12 @@ def main() -> None:
         "rustc": os.environ.get("RES_RUSTC", ""),
         "rustc-wasm64": os.environ.get("RES_RUSTC_WASM64", ""),
     }
+    bad_jobs = {k: v for k, v in job_results.items() if v not in ("success", "skipped", "")}
+    if bad_jobs:
+        raise SystemExit(
+            f"Refusing to publish partial release '{release_tag}': "
+            f"upstream jobs did not all succeed ({bad_jobs})."
+        )
     allow_overwrite = os.environ.get("ALLOW_OVERWRITE", "false").lower() == "true"
     dist = pathlib.Path("all-dist")
     org = os.environ["WASMOS_OCI_ORG"]
