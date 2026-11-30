@@ -1,6 +1,7 @@
 #include <features.h>
 #include "libc.h"
 
+weak int __main_void(void);
 weak int __main_argc_argv(int, char **);
 weak int main(int, char **, char **);
 weak void _fini(void);
@@ -9,6 +10,8 @@ int __libc_start_main(int (*)(int, char **, char **), int, char **,
 
 static int __submilli_call_main(int argc, char **argv, char **envp)
 {
+	if (__main_void)
+		return __main_void();
 	if (__main_argc_argv)
 		return __main_argc_argv(argc, argv);
 	if (main)
