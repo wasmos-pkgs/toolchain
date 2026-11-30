@@ -11,6 +11,6 @@ linux_tag = "v6.12"
 llvm_repo = "https://github.com/llvm/llvm-project.git"
 llvm_tag = "llvmorg-21.1.8"
 abi_repo = "https://github.com/submilli/wasmos.git"
-abi_tag = "abi-v2.0.0"
+abi_tag = "abi-v2.0.1"
 hosts = ["wasm64"]
 deps = ["postlink/0.1.0", "llvm/21.1.8"]

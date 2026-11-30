@@ -104,6 +104,8 @@ def create_relocatable_wrappers(prefix: pathlib.Path, target_is_windows: bool) -
             "strip": "llvm-strip.exe",
             "objcopy": "llvm-objcopy.exe",
             "objdump": "llvm-objdump.exe",
+            "addr2line": "llvm-addr2line.exe",
+            "symbolizer": "llvm-symbolizer.exe",
             "ld": "wasm-ld.exe",
         }.items():
             write_cmd(
@@ -146,6 +148,8 @@ exec "$DIR/llvm/bin/clang" -static "$@" --target={TRIPLE} --sysroot="$DIR/sysroo
         "strip": "llvm-strip",
         "objcopy": "llvm-objcopy",
         "objdump": "llvm-objdump",
+        "addr2line": "llvm-addr2line",
+        "symbolizer": "llvm-symbolizer",
         "ld": "wasm-ld",
     }.items():
         link = bin_dir / f"{TRIPLE}-{short}"
@@ -288,6 +292,7 @@ def main() -> None:
             "llvm-strip",
             "llvm-objcopy",
             "llvm-objdump",
+            "llvm-symbolizer",
             "llvm-config",
             "clang-resource-headers",
             "llvm-libraries",
@@ -344,6 +349,7 @@ def main() -> None:
             "llvm-strip",
             "llvm-objcopy",
             "llvm-objdump",
+            "llvm-symbolizer",
             "llvm-config",
             "FileCheck",
             "clang-resource-headers",
@@ -358,7 +364,7 @@ def main() -> None:
     llvm_bin = runtime_prefix / "llvm/bin"
     llvm_bin.mkdir(parents=True, exist_ok=True)
     if target_is_windows:
-        for tool in ["clang.exe", "lld.exe", "llvm-ar.exe", "llvm-nm.exe", "llvm-objcopy.exe", "llvm-objdump.exe"]:
+        for tool in ["clang.exe", "lld.exe", "llvm-ar.exe", "llvm-nm.exe", "llvm-objcopy.exe", "llvm-objdump.exe", "llvm-symbolizer.exe"]:
             src_bin = llvm_build / "bin" / tool
             if src_bin.is_file():
                 shutil.copy2(src_bin, llvm_bin / tool)
@@ -367,10 +373,11 @@ def main() -> None:
             ("wasm-ld.exe", "lld.exe"),
             ("llvm-ranlib.exe", "llvm-ar.exe"),
             ("llvm-strip.exe", "llvm-objcopy.exe"),
+            ("llvm-addr2line.exe", "llvm-symbolizer.exe"),
         ]:
             shutil.copy2(llvm_bin / target_name, llvm_bin / alias)
     else:
-        for tool in ["clang-21", "lld", "llvm-ar", "llvm-nm", "llvm-objcopy", "llvm-objdump"]:
+        for tool in ["clang-21", "lld", "llvm-ar", "llvm-nm", "llvm-objcopy", "llvm-objdump", "llvm-symbolizer"]:
             src_bin = llvm_build / "bin" / tool
             if src_bin.is_file():
                 dst_bin = llvm_bin / tool
@@ -392,6 +399,7 @@ def main() -> None:
             ("wasm-ld", "lld"),
             ("llvm-ranlib", "llvm-ar"),
             ("llvm-strip", "llvm-objcopy"),
+            ("llvm-addr2line", "llvm-symbolizer"),
         ]:
             link = llvm_bin / link_name
             if link.is_symlink() or link.exists():
