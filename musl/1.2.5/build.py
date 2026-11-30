@@ -93,17 +93,33 @@ def strip_kernel_blocks(text: str) -> str:
                 if rest_clean == "__KERNEL__":
                     stack.append((True, False))
                     continue
+                if rest_clean == "__EXPORTED_HEADERS__":
+                    stack.append((True, parent_keep))
+                    continue
                 stack.append((False, parent_keep))
             elif directive == "ifndef":
                 if rest_clean == "__KERNEL__":
                     stack.append((True, parent_keep))
                     continue
-                stack.append((False, parent_keep))
-            elif directive == "if":
-                if rest_clean in ("defined(__KERNEL__)", "defined (__KERNEL__)"):
+                if rest_clean == "__EXPORTED_HEADERS__":
                     stack.append((True, False))
                     continue
-                if rest_clean in ("!defined(__KERNEL__)", "!defined (__KERNEL__)"):
+                stack.append((False, parent_keep))
+            elif directive == "if":
+                if rest_clean in (
+                    "defined(__KERNEL__)",
+                    "defined (__KERNEL__)",
+                    "!defined(__EXPORTED_HEADERS__)",
+                    "!defined (__EXPORTED_HEADERS__)",
+                ):
+                    stack.append((True, False))
+                    continue
+                if rest_clean in (
+                    "!defined(__KERNEL__)",
+                    "!defined (__KERNEL__)",
+                    "defined(__EXPORTED_HEADERS__)",
+                    "defined (__EXPORTED_HEADERS__)",
+                ):
                     stack.append((True, parent_keep))
                     continue
                 stack.append((False, parent_keep))
