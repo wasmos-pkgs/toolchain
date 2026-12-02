@@ -24,6 +24,7 @@
 )]
 
 use wasmos_abi::kernel_block as kb;
+use wasmos_abi::syscalls::nr;
 use wasmos_abi::{TargetHeader, DYN_BASE, TARGET_SECTION_NAME};
 use wasmos_postlink::{
     dyncall_report, rewrite_module, rewrite_module_with_options, ForkClass, PostlinkError,
@@ -205,6 +206,29 @@ fn dynamic_code(caller: &mut Caller<'_, Host>, memory: Memory, target: i64, x: i
     }
 }
 
+/// The host's side of a call that creates a process. Without instrumentation it returns the
+/// next decision at once; with it, it starts the unwind (`docs/abi.md` section 8.1, step 1).
+fn host_fork(caller: &mut Caller<'_, Host>, memory: Memory) -> i64 {
+    if !caller.data().instrumented {
+        let host = caller.data_mut();
+        let v = host.decisions[host.forks];
+        host.forks += 1;
+        return v;
+    }
+    let state_addr = usize::try_from(KB_ADDR + kb::STATE_OFFSET).unwrap();
+    let mut state = [0_u8; 4];
+    memory.read(&*caller, state_addr, &mut state).unwrap();
+    assert_eq!(
+        u32::from_le_bytes(state),
+        kb::STATE_RUNNING,
+        "a forking call reached the host while not running"
+    );
+    memory
+        .write(caller, state_addr, &kb::STATE_UNWINDING.to_le_bytes())
+        .unwrap();
+    0
+}
+
 /// Run `_start` to completion, driving the fork protocol when `instrumented`.
 fn run(wasm: &[u8], decisions: &[i64], instrumented: bool) -> Outcome {
     run_with(wasm, decisions, instrumented, false)
@@ -308,25 +332,29 @@ fn run_with(wasm: &[u8], decisions: &[i64], instrumented: bool, dynamic: bool) -
         .func_wrap(
             "linux",
             "SYS_fork",
-            move |mut caller: Caller<'_, Host>| -> i64 {
-                if !caller.data().instrumented {
-                    let host = caller.data_mut();
-                    let v = host.decisions[host.forks];
-                    host.forks += 1;
-                    return v;
+            move |mut caller: Caller<'_, Host>| -> i64 { host_fork(&mut caller, memory) },
+        )
+        .unwrap();
+    // The import for a syscall whose number is only known at run time. `clone` creates a
+    // process through it as `SYS_fork` does; any other number here returns its first argument.
+    linker
+        .func_wrap(
+            "linux",
+            "SYS__syscall",
+            move |mut caller: Caller<'_, Host>,
+                  number: i64,
+                  a: i64,
+                  _: i64,
+                  _: i64,
+                  _: i64,
+                  _: i64,
+                  _: i64|
+                  -> i64 {
+                if number == i64::from(nr::CLONE) {
+                    host_fork(&mut caller, memory)
+                } else {
+                    a
                 }
-                let state_addr = usize::try_from(KB_ADDR + kb::STATE_OFFSET).unwrap();
-                let mut state = [0_u8; 4];
-                memory.read(&caller, state_addr, &mut state).unwrap();
-                assert_eq!(
-                    u32::from_le_bytes(state),
-                    kb::STATE_RUNNING,
-                    "SYS_fork reached the host while not running"
-                );
-                memory
-                    .write(&mut caller, state_addr, &kb::STATE_UNWINDING.to_le_bytes())
-                    .unwrap();
-                0
             },
         )
         .unwrap();
@@ -557,6 +585,30 @@ fn fork_under_br_table() {
              (call $put (i64.const 2) (call $sw (i32.const 2))))"#,
         2,
     );
+}
+
+/// The number of a syscall made through `linux.SYS__syscall` is only known at run time and can
+/// be `clone`'s (`docs/abi.md` section 8.2), so every caller of that import can unwind. A call
+/// with another number goes through the same instrumented frames and just returns.
+#[test]
+fn clone_through_the_generic_syscall_import() {
+    let wasm = fixture(
+        r#"(import "linux" "SYS__syscall"
+             (func $syscall (param i64 i64 i64 i64 i64 i64 i64) (result i64)))"#,
+        r#"(func $raw (param $nr i64) (param $a i64) (result i64)
+             (call $log (local.get $nr))
+             (call $syscall (local.get $nr) (local.get $a)
+               (i64.const 0) (i64.const 0) (i64.const 0) (i64.const 0) (i64.const 0)))
+           (func $start
+             (local $kept i64)
+             (local.set $kept (i64.const 31))
+             ;; getpid's number: no process is created.
+             (call $put (i64.const 0) (call $raw (i64.const 172) (i64.const 5)))
+             ;; clone(SIGCHLD)
+             (call $put (i64.const 1) (call $raw (i64.const 220) (i64.const 17)))
+             (call $put (i64.const 2) (local.get $kept)))"#,
+    );
+    let _ = differential(&wasm, 1);
 }
 
 #[test]

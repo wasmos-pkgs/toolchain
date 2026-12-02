@@ -3,7 +3,8 @@
 //! **Fork instrumentation.** Whole-program, call-graph-scoped unwind/rewind for
 //! `linux.SYS_fork`. It preserves WebAssembly 3.0 structured control flow (`block`, `loop`,
 //! `if`, `try_table` / `exnref`) and instruments *only* the functions that can transitively
-//! reach a process-cloning `linux` import (`SYS_fork`, `SYS_clone`, `SYS_clone3`).
+//! reach a process-cloning `linux` import: `SYS_fork`, `SYS_clone`, `SYS_clone3`, and
+//! `SYS__syscall`, whose number is only known at run time and can be `clone`'s.
 //!
 //! **Dynamic-call gates** (`docs/abi.md` section 12.1). A function pointer is either an index
 //! into the function table or, at `DYN_BASE` and above, the address of RV64 machine code.
@@ -424,11 +425,13 @@ fn collect_external_fork_symbols(
 ) -> (BTreeSet<String>, BTreeSet<String>) {
     // Imported functions that can reach `fork` even when the library that defines them is not
     // found (docs/abi.md section 8.2). `system`, `popen` and `posix_spawn` are not here: they
-    // use `SYS_spawn` (section 9) and never fork.
+    // use `SYS_spawn` (section 9) and never fork. `syscall` is here because its number can be
+    // `clone`'s: it reaches `linux.SYS__syscall`.
     let mut fork_syms: BTreeSet<String> = [
         "fork",
         "_Fork",
         "vfork",
+        "syscall",
         "wordexp",
         "__libc_start_main",
         "__main_argc_argv",
