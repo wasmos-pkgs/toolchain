@@ -1,0 +1,6 @@
+direct 42
+indirect 100
+with_arg 42
+two 13
+fcntl 0
+status 0

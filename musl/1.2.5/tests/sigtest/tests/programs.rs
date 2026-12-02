@@ -107,6 +107,32 @@ fn longdouble() {
     check("longdouble", b"");
 }
 
+#[test]
+fn varargs_null_page() {
+    check("varargs_null_page", b"");
+}
+
+#[test]
+fn target_header_is_abi_v2_1() {
+    use wasmparser::{Parser, Payload};
+
+    let wasm = compile("varargs_null_page");
+    let mut header = None;
+    for payload in Parser::new(0).parse_all(&wasm) {
+        if let Payload::CustomSection(sec) = payload.expect("parse the program") {
+            if sec.name() == "submilli.target" {
+                header = Some(sec.data().to_vec());
+            }
+        }
+    }
+    let data = header.expect("missing submilli.target custom section");
+    assert_eq!(data.len(), 16, "unexpected submilli.target length");
+    assert_eq!(&data[0..4], b"smli");
+    let major = u16::from_le_bytes([data[4], data[5]]);
+    let minor = u16::from_le_bytes([data[6], data[7]]);
+    assert_eq!((major, minor), (2, 1), "expected ABI v2.1 target header");
+}
+
 /// No call into the compiler runtime goes through a signature-mismatch stub.
 ///
 /// wasm-ld replaces a call whose signature differs from the definition's with a stub that

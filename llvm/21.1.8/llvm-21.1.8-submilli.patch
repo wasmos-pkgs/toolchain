@@ -783,13 +783,13 @@ index e1192706e..4191661c8 100644
 +  // ABI v2 target header (16 bytes, little-endian; docs/abi.md §2.3):
 +  //   0..4:   magic "smli"
 +  //   4..6:   major = 2
-+  //   6..8:   minor = 0
++  //   6..8:   minor = 1
 +  //   8:      profile = 0
 +  //   9..12:  reserved = 0
 +  //   12..16: 32-bit flags. wasmos-postlink fills them in. The linker sets only
 +  //           DYNCALL_MAY_FORK (bit 2), which is how --dyncall-may-fork reaches
 +  //           wasmos-postlink.
-+  uint8_t targetHeader[16] = {'s', 'm', 'l', 'i', 2, 0, 0, 0,
++  uint8_t targetHeader[16] = {'s', 'm', 'l', 'i', 2, 0, 1, 0,
 +                              0,   0,   0,   0,   0, 0, 0, 0};
 +  if (ctx.arg.dyncallMayFork)
 +    targetHeader[12] |= 1 << 2;
@@ -1192,3 +1192,22 @@ diff --git a/llvm/lib/Target/WebAssembly/WebAssemblyISelLowering.cpp b/llvm/lib/
    }
  
    SmallVectorImpl<ISD::InputArg> &Ins = CLI.Ins;
+@@ -1382,7 +1391,17 @@
+     if (!Chains.empty())
+       Chain = DAG.getNode(ISD::TokenFactor, DL, MVT::Other, Chains);
+   } else if (IsVarArg) {
+-    FINode = DAG.getIntPtrConstant(0, DL);
++    // Pass a zeroed stack slot instead of null so callees that unconditionally
++    // read an optional argument (e.g. fcntl, ioctl, open, prctl, semctl,
++    // syscall) do not load from the unmapped null page (M3-10).
++    MaybeAlign StackAlign = Layout.getStackAlignment();
++    assert(StackAlign && "data layout string is missing stack alignment");
++    uint64_t SlotBytes = PtrVT.getFixedSizeInBits() / 8;
++    int FI = MF.getFrameInfo().CreateStackObject(SlotBytes, *StackAlign,
++                                                 /*isSS=*/false);
++    FINode = DAG.getFrameIndex(FI, PtrVT);
++    Chain = DAG.getStore(Chain, DL, DAG.getConstant(0, DL, PtrVT), FINode,
++                         MachinePointerInfo::getFixedStack(MF, FI, 0));
+   }
+ 
+   if (Callee->getOpcode() == ISD::GlobalAddress) {

@@ -95,8 +95,8 @@ fn rewrites_linux_fork_and_sets_v2_target_header_flag() -> Result<(), PostlinkEr
 
     let raw = extract_target_header(&rewritten).ok_or(PostlinkError::InvalidTargetHeader)?;
     let decoded = TargetHeader::decode(&raw).map_err(|_| PostlinkError::InvalidTargetHeader)?;
-    assert_eq!(decoded.major, 2);
-    assert_eq!(decoded.minor, 0);
+    assert_eq!(decoded.major, TARGET_ABI_MAJOR);
+    assert_eq!(decoded.minor, TARGET_ABI_MINOR);
     assert_eq!(decoded.profile, 0);
     assert_eq!(decoded.flags, TargetHeader::FLAG_FORK_INSTRUMENTED);
     // Verify v2 flags live at bytes 12..16 (reserved 9..12 stay zero).

@@ -463,6 +463,16 @@ fn syscall(caller: &mut Caller<'_, Host>, name: &str, a: &[i64]) -> Result<i64> 
             }
             0
         }
+        "SYS_fcntl" => {
+            // F_GETFD (1) takes no third argument in callers; musl reads it via va_arg.
+            // With page 0 poisoned (0xAA), an old compiler passing a null va_list would
+            // pass a non-zero poisoned value here instead of 0.
+            if arg(1) == 1 {
+                if uarg(2) == 0 { 0 } else { -14 }
+            } else {
+                -ENOSYS
+            }
+        }
         "SYS_sigdeliver" => return Host::sigdeliver(caller, uarg(0)),
         "SYS_rt_sigreturn" => return Host::rt_sigreturn(caller, uarg(0)),
         _ => -ENOSYS,
@@ -534,6 +544,8 @@ pub fn run(wasm: &[u8], stdin: &[u8]) -> Result<Outcome> {
         },
     );
     let memory = Memory::new(&mut store, MemoryType::new64(total_pages, None))?;
+    // Poison page 0 so any load from the null page reads 0xAA instead of zero (M3-10).
+    memory.write(&mut store, 0, &vec![0xAA_u8; PAGE as usize])?;
     store.data_mut().memory = Some(memory);
     let kb_global = Global::new(
         &mut store,
