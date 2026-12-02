@@ -3,9 +3,10 @@
 # safepoint of the kernel's patched Wasmtime (docs/abi.md section 10.2).
 #
 # The patched engine is not published. This script builds it the way the wasmos repository
-# does (scripts/apply-wasmtime-patch.py there): it downloads wasmtime and
+# does (scripts/apply-wasmtime-patch.py there): it downloads wasmtime, wasmtime-environ and
 # wasmtime-internal-cranelift 49.0.6 from crates.io into tests/safepoint/vendor/ and applies
-# the wasmos patches, taken at the revision postlink already pins for wasmos-abi.
+# the wasmos patches, taken at the revision postlink already pins for wasmos-abi. The three
+# are patched together: a hook added to one is declared in another.
 #
 # usage: run-safepoint.sh          (needs cargo, curl, tar and git)
 set -eu
@@ -21,7 +22,7 @@ mkdir -p "$VENDOR"
 STAMP="$VENDOR/.wasmos-rev"
 if [ "$(cat "$STAMP" 2>/dev/null || true)" != "$REV" ]; then
   echo "vendoring the patched Wasmtime $VERSION from wasmos $REV" >&2
-  for crate in wasmtime wasmtime-internal-cranelift; do
+  for crate in wasmtime wasmtime-environ wasmtime-internal-cranelift; do
     dir="$VENDOR/$crate-$VERSION"
     rm -rf "$dir"
     curl -fsSL "https://static.crates.io/crates/$crate/$crate-$VERSION.crate" | tar -xz -C "$VENDOR"
