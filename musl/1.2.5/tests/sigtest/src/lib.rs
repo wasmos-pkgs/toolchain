@@ -39,6 +39,18 @@ const EPERM: i64 = 1;
 const ENOTTY: i64 = 25;
 const ENOMEM: i64 = 12;
 
+/// Numbers that libc's `syscall()` passes through the generic `SYS__syscall` import, because
+/// the number is only known at run time. Only those the test programs pass to `syscall()`.
+const GENERIC: &[(i64, &str)] = &[
+    (25, "SYS_fcntl"),
+    (64, "SYS_write"),
+    (129, "SYS_kill"),
+    (130, "SYS_tkill"),
+    (131, "SYS_tgkill"),
+    (172, "SYS_getpid"),
+    (178, "SYS_gettid"),
+];
+
 const SIGKILL: u32 = 9;
 const SIGALRM: u32 = 14;
 const SIGCHLD: u32 = 17;
@@ -483,6 +495,10 @@ fn syscall(caller: &mut Caller<'_, Host>, name: &str, a: &[i64]) -> Result<i64> 
         }
         "SYS_sigdeliver" => return Host::sigdeliver(caller, uarg(0)),
         "SYS_rt_sigreturn" => return Host::rt_sigreturn(caller, uarg(0)),
+        "SYS__syscall" => match GENERIC.iter().find(|(nr, _)| *nr == arg(0)) {
+            Some((_, name)) => return syscall(caller, name, a.get(1..).unwrap_or(&[])),
+            None => -ENOSYS,
+        },
         _ => -ENOSYS,
     })
 }

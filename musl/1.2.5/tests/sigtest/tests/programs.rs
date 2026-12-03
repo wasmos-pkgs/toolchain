@@ -113,6 +113,11 @@ fn varargs_null_page() {
 }
 
 #[test]
+fn syscall_args() {
+    check("syscall_args", b"");
+}
+
+#[test]
 fn cancel_masked() {
     check("cancel_masked", b"");
 }

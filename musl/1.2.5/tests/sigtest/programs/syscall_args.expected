@@ -1,0 +1,7 @@
+fcntl 0
+write
+written 6
+tgkill 0
+got 10
+same number 1
+status 0
