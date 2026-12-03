@@ -296,7 +296,7 @@ def apply_musl_port(musl_src: pathlib.Path, abi_root: pathlib.Path) -> None:
     )
     patch_once(
         musl_src / "src/internal/syscall.h",
-        "__wasm_cp_check",
+        "__wasm_syscall_cp0",
         "#define __syscall_cp0(n) (__syscall_cp)(n,0,0,0,0,0,0)\n"
         "#define __syscall_cp1(n,a) (__syscall_cp)(n,__scc(a),0,0,0,0,0)\n"
         "#define __syscall_cp2(n,a,b) (__syscall_cp)(n,__scc(a),__scc(b),0,0,0,0)\n"
@@ -305,15 +305,13 @@ def apply_musl_port(musl_src: pathlib.Path, abi_root: pathlib.Path) -> None:
         "#define __syscall_cp5(n,a,b,c,d,e) (__syscall_cp)(n,__scc(a),__scc(b),__scc(c),__scc(d),__scc(e),0)\n"
         "#define __syscall_cp6(n,a,b,c,d,e,f) (__syscall_cp)(n,__scc(a),__scc(b),__scc(c),__scc(d),__scc(e),__scc(f))",
         "#ifdef __wasm__\n"
-        "hidden void __wasm_cp_check(void);\n"
-        "hidden long __wasm_cp_finish(long);\n"
-        "#define __syscall_cp0(n) (__wasm_cp_check(), __wasm_cp_finish(__syscall0(n)))\n"
-        "#define __syscall_cp1(n,a) (__wasm_cp_check(), __wasm_cp_finish(__syscall1(n,a)))\n"
-        "#define __syscall_cp2(n,a,b) (__wasm_cp_check(), __wasm_cp_finish(__syscall2(n,a,b)))\n"
-        "#define __syscall_cp3(n,a,b,c) (__wasm_cp_check(), __wasm_cp_finish(__syscall3(n,a,b,c)))\n"
-        "#define __syscall_cp4(n,a,b,c,d) (__wasm_cp_check(), __wasm_cp_finish(__syscall4(n,a,b,c,d)))\n"
-        "#define __syscall_cp5(n,a,b,c,d,e) (__wasm_cp_check(), __wasm_cp_finish(__syscall5(n,a,b,c,d,e)))\n"
-        "#define __syscall_cp6(n,a,b,c,d,e,f) (__wasm_cp_check(), __wasm_cp_finish(__syscall6(n,a,b,c,d,e,f)))\n"
+        "#define __syscall_cp0(n) __wasm_syscall_cp0(n)\n"
+        "#define __syscall_cp1(n,a) __wasm_syscall_cp1(n,__scc(a))\n"
+        "#define __syscall_cp2(n,a,b) __wasm_syscall_cp2(n,__scc(a),__scc(b))\n"
+        "#define __syscall_cp3(n,a,b,c) __wasm_syscall_cp3(n,__scc(a),__scc(b),__scc(c))\n"
+        "#define __syscall_cp4(n,a,b,c,d) __wasm_syscall_cp4(n,__scc(a),__scc(b),__scc(c),__scc(d))\n"
+        "#define __syscall_cp5(n,a,b,c,d,e) __wasm_syscall_cp5(n,__scc(a),__scc(b),__scc(c),__scc(d),__scc(e))\n"
+        "#define __syscall_cp6(n,a,b,c,d,e,f) __wasm_syscall_cp6(n,__scc(a),__scc(b),__scc(c),__scc(d),__scc(e),__scc(f))\n"
         "#else\n"
         "#define __syscall_cp0(n) (__syscall_cp)(n,0,0,0,0,0,0)\n"
         "#define __syscall_cp1(n,a) (__syscall_cp)(n,__scc(a),0,0,0,0,0)\n"

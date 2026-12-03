@@ -1,0 +1,5 @@
+alarm
+read 1
+got x 1
+cleanup
+status 0

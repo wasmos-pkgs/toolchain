@@ -113,6 +113,21 @@ fn varargs_null_page() {
 }
 
 #[test]
+fn cancel_masked() {
+    check("cancel_masked", b"");
+}
+
+#[test]
+fn cancel_restart() {
+    check("cancel_restart", b"x");
+}
+
+#[test]
+fn cancel_disable() {
+    check("cancel_disable", b"xy");
+}
+
+#[test]
 fn target_header_is_abi_v2_1() {
     use wasmparser::{Parser, Payload};
 

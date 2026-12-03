@@ -344,7 +344,15 @@ fn syscall(caller: &mut Caller<'_, Host>, name: &str, a: &[i64]) -> Result<i64> 
         }
         "SYS_getuid" | "SYS_geteuid" | "SYS_getgid" | "SYS_getegid" => 0,
         "SYS_ioctl" => -ENOTTY,
-        "SYS_futex" => 0,
+        "SYS_futex" => {
+            // FUTEX_WAIT (op & 0x7f == 0) is non-restartable on Linux and returns -EINTR on
+            // signal interruption; FUTEX_WAKE and other ops complete immediately.
+            if (arg(1) & 0x7f) == 0 {
+                caller.data_mut().interrupted_by_alarm(false).unwrap_or(0)
+            } else {
+                0
+            }
+        }
         "SYS_brk" => -ENOMEM,
         "SYS_mmap" => {
             let len = (uarg(1) + PAGE - 1) & !(PAGE - 1);
