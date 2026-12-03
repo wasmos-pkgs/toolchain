@@ -317,57 +317,6 @@ def apply_musl_port(musl_src: pathlib.Path, abi_root: pathlib.Path) -> None:
         "#endif\n"
         "#endif",
     )
-    # syscall() is variadic, and a variadic `int` takes 4 bytes in the Wasm C
-    # ABI's argument buffer, while syscall() reads every argument as a `long`.
-    # A call such as syscall(SYS_futex, addr, FUTEX_WAIT, val, ts) would pass
-    # the kernel shifted, partly garbage arguments. Make every call convert its
-    # arguments to `long` first: a macro in C, an overload in C++ (so members
-    # named `syscall` keep working). musl's own internal macro replaces it.
-    patch_once(
-        musl_src / "include/unistd.h",
-        "__wasm_syscall_arg",
-        "long syscall(long, ...);\n",
-        "long syscall(long, ...);\n"
-        "#ifdef __wasm__\n"
-        "#ifdef __cplusplus\n"
-        "extern \"C++\" {\n"
-        "template <typename... __wasm_syscall_args>\n"
-        "inline long syscall(long __n, __wasm_syscall_args... __a)\n"
-        "{\n"
-        "\tstatic_assert(sizeof...(__a) <= 6, \"syscall() takes at most six arguments\");\n"
-        "\tlong (*__f)(long, ...) = ::syscall;\n"
-        "\treturn __f(__n, (long)(__a)...);\n"
-        "}\n"
-        "}\n"
-        "#elif !defined(syscall)\n"
-        "#define __wasm_syscall_arg(x) ((long)(x))\n"
-        "#define __wasm_syscall_pick(a,b,c,d,e,f,g,n,...) n\n"
-        "#define __wasm_syscall_cat2(a,b) a##b\n"
-        "#define __wasm_syscall_cat(a,b) __wasm_syscall_cat2(a,b)\n"
-        "#define __wasm_syscall1(n) (syscall)(__wasm_syscall_arg(n))\n"
-        "#define __wasm_syscall2(n,a) (syscall)(__wasm_syscall_arg(n),__wasm_syscall_arg(a))\n"
-        "#define __wasm_syscall3(n,a,b) (syscall)(__wasm_syscall_arg(n),__wasm_syscall_arg(a),"
-        "__wasm_syscall_arg(b))\n"
-        "#define __wasm_syscall4(n,a,b,c) (syscall)(__wasm_syscall_arg(n),__wasm_syscall_arg(a),"
-        "__wasm_syscall_arg(b),__wasm_syscall_arg(c))\n"
-        "#define __wasm_syscall5(n,a,b,c,d) (syscall)(__wasm_syscall_arg(n),__wasm_syscall_arg(a),"
-        "__wasm_syscall_arg(b),__wasm_syscall_arg(c),__wasm_syscall_arg(d))\n"
-        "#define __wasm_syscall6(n,a,b,c,d,e) (syscall)(__wasm_syscall_arg(n),__wasm_syscall_arg(a),"
-        "__wasm_syscall_arg(b),__wasm_syscall_arg(c),__wasm_syscall_arg(d),__wasm_syscall_arg(e))\n"
-        "#define __wasm_syscall7(n,a,b,c,d,e,f) (syscall)(__wasm_syscall_arg(n),__wasm_syscall_arg(a),"
-        "__wasm_syscall_arg(b),__wasm_syscall_arg(c),__wasm_syscall_arg(d),__wasm_syscall_arg(e),"
-        "__wasm_syscall_arg(f))\n"
-        "#define syscall(...) __wasm_syscall_cat(__wasm_syscall, "
-        "__wasm_syscall_pick(__VA_ARGS__,7,6,5,4,3,2,1,))(__VA_ARGS__)\n"
-        "#endif\n"
-        "#endif\n",
-    )
-    patch_once(
-        musl_src / "src/internal/syscall.h",
-        "#undef syscall\n#define syscall(...)",
-        "#define syscall(...) __syscall_ret(__syscall(__VA_ARGS__))",
-        "#undef syscall\n#define syscall(...) __syscall_ret(__syscall(__VA_ARGS__))",
-    )
     patch_once(
         musl_src / "src/internal/syscall.h",
         "__wasm_syscall_cp0",

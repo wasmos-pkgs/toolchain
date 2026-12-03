@@ -1,0 +1,6 @@
+as long 998003
+negative -7
+unsigned as long -2147483648
+mixed -5 2147483648 2.5 -3 0.25 end
+long double at 16, end at 56
+status 0

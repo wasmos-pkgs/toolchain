@@ -357,6 +357,25 @@ index 5054868b5..a94839113 100644
  }
  
  ToolChain::RuntimeLibType WebAssembly::GetDefaultRuntimeLibType() const {
+diff --git a/clang/lib/CodeGen/Targets/WebAssembly.cpp b/clang/lib/CodeGen/Targets/WebAssembly.cpp
+--- a/clang/lib/CodeGen/Targets/WebAssembly.cpp
++++ b/clang/lib/CodeGen/Targets/WebAssembly.cpp
+@@ -161,9 +161,13 @@
+   bool IsIndirect = isAggregateTypeForABI(Ty) &&
+                     !isEmptyRecord(getContext(), Ty, true) &&
+                     !isSingleElementStruct(Ty, getContext());
++  // wasm64 (wasmos ABI 2.2): every argument takes at least an 8-byte slot;
++  // an integer narrower than 64 bits is sign-extended in it, and lies in its
++  // low bytes. See WebAssemblyTargetLowering::LowerCall.
++  CharUnits SlotSize = CharUnits::fromQuantity(
++      getTarget().getPointerWidth(LangAS::Default) == 64 ? 8 : 4);
+   return emitVoidPtrVAArg(CGF, VAListAddr, Ty, IsIndirect,
+-                          getContext().getTypeInfoInChars(Ty),
+-                          CharUnits::fromQuantity(4),
++                          getContext().getTypeInfoInChars(Ty), SlotSize,
+                           /*AllowHigherAlign=*/true, Slot);
+ }
+ 
 diff --git a/compiler-rt/lib/builtins/fp_compare_impl.inc b/compiler-rt/lib/builtins/fp_compare_impl.inc
 index f883338c4..fa1629fc1 100644
 --- a/compiler-rt/lib/builtins/fp_compare_impl.inc
@@ -735,10 +754,9 @@ index 52888ad25..a174eb9a4 100644
            error(toString(file) + ": relocation " +
                  relocTypeToString(reloc.Type) +
 diff --git a/lld/wasm/SyntheticSections.cpp b/lld/wasm/SyntheticSections.cpp
-index e1192706e..4191661c8 100644
 --- a/lld/wasm/SyntheticSections.cpp
 +++ b/lld/wasm/SyntheticSections.cpp
-@@ -432,7 +432,7 @@ void GlobalSection::addInternalGOTEntry(Symbol *sym) {
+@@ -432,7 +432,7 @@
  }
  
  void GlobalSection::generateRelocationCode(raw_ostream &os, bool TLS) const {
@@ -747,7 +765,7 @@ index e1192706e..4191661c8 100644
    bool is64 = ctx.arg.is64.value_or(false);
    unsigned opcode_ptr_const = is64 ? WASM_OPCODE_I64_CONST
                                     : WASM_OPCODE_I32_CONST;
-@@ -494,7 +494,7 @@ void GlobalSection::writeBody() {
+@@ -494,7 +494,7 @@
          mutable_ = true;
        // With multi-theadeding any TLS globals must be mutable since they get
        // set during `__wasm_apply_global_tls_relocs`
@@ -756,7 +774,7 @@ index e1192706e..4191661c8 100644
          mutable_ = true;
      }
      WasmGlobalType type{itype, mutable_};
-@@ -531,10 +531,11 @@ void GlobalSection::writeBody() {
+@@ -531,10 +531,11 @@
      } else {
        WasmInitExpr initExpr;
        if (auto *d = dyn_cast<DefinedData>(sym))
@@ -771,7 +789,7 @@ index e1192706e..4191661c8 100644
        else if (auto *f = dyn_cast<FunctionSymbol>(sym))
          initExpr = intConst(f->isStub ? 0 : f->getTableIndex(), is64);
        else {
-@@ -635,7 +636,25 @@ void DataCountSection::writeBody() {
+@@ -635,7 +636,25 @@
  }
  
  bool DataCountSection::isNeeded() const {
@@ -783,13 +801,13 @@ index e1192706e..4191661c8 100644
 +  // ABI v2 target header (16 bytes, little-endian; docs/abi.md §2.3):
 +  //   0..4:   magic "smli"
 +  //   4..6:   major = 2
-+  //   6..8:   minor = 1
++  //   6..8:   minor = 2
 +  //   8:      profile = 0
 +  //   9..12:  reserved = 0
 +  //   12..16: 32-bit flags. wasmos-postlink fills them in. The linker sets only
 +  //           DYNCALL_MAY_FORK (bit 2), which is how --dyncall-may-fork reaches
 +  //           wasmos-postlink.
-+  uint8_t targetHeader[16] = {'s', 'm', 'l', 'i', 2, 0, 1, 0,
++  uint8_t targetHeader[16] = {'s', 'm', 'l', 'i', 2, 0, 2, 0,
 +                              0,   0,   0,   0,   0, 0, 0, 0};
 +  if (ctx.arg.dyncallMayFork)
 +    targetHeader[12] |= 1 << 2;
@@ -1192,7 +1210,40 @@ diff --git a/llvm/lib/Target/WebAssembly/WebAssemblyISelLowering.cpp b/llvm/lib/
    }
  
    SmallVectorImpl<ISD::InputArg> &Ins = CLI.Ins;
-@@ -1382,7 +1391,17 @@
+@@ -1340,16 +1349,30 @@
+   if (IsVarArg) {
+     // Outgoing non-fixed arguments are placed in a buffer. First
+     // compute their offsets and the total amount of buffer space needed.
++    // wasm64 (wasmos ABI 2.2): every argument takes at least an 8-byte slot,
++    // aligned to at least 8, and an integer narrower than 64 bits is
++    // sign-extended into it, as an LP64 register would hold it. C code reads
++    // an int argument as a long (syscall, fcntl, ioctl, prctl); with 4-byte
++    // slots that read the next argument too.
++    bool Wide = PtrVT == MVT::i64;
+     for (unsigned I = NumFixedArgs; I < Outs.size(); ++I) {
+       const ISD::OutputArg &Out = Outs[I];
+       SDValue &Arg = OutVals[I];
+       EVT VT = Arg.getValueType();
+       assert(VT != MVT::iPTR && "Legalized args should be concrete");
++      if (Wide && VT.isScalarInteger() && VT.getSizeInBits() < 64) {
++        Arg = DAG.getNode(ISD::SIGN_EXTEND, DL, MVT::i64, Arg);
++        VT = MVT::i64;
++      }
+       Type *Ty = VT.getTypeForEVT(*DAG.getContext());
+       Align Alignment =
+           std::max(Out.Flags.getNonZeroOrigAlign(), Layout.getABITypeAlign(Ty));
+-      unsigned Offset =
+-          CCInfo.AllocateStack(Layout.getTypeAllocSize(Ty), Alignment);
++      uint64_t Size = Layout.getTypeAllocSize(Ty);
++      if (Wide) {
++        Alignment = std::max(Alignment, Align(8));
++        Size = std::max<uint64_t>(Size, 8);
++      }
++      unsigned Offset = CCInfo.AllocateStack(Size, Alignment);
+       CCInfo.addLoc(CCValAssign::getMem(ArgLocs.size(), VT.getSimpleVT(),
+                                         Offset, VT.getSimpleVT(),
+                                         CCValAssign::Full));
+@@ -1382,7 +1405,26 @@
      if (!Chains.empty())
        Chain = DAG.getNode(ISD::TokenFactor, DL, MVT::Other, Chains);
    } else if (IsVarArg) {
@@ -1202,12 +1253,21 @@ diff --git a/llvm/lib/Target/WebAssembly/WebAssemblyISelLowering.cpp b/llvm/lib/
 +    // syscall) do not load from the unmapped null page (M3-10).
 +    MaybeAlign StackAlign = Layout.getStackAlignment();
 +    assert(StackAlign && "data layout string is missing stack alignment");
++    // Two slots, 16 bytes, so that a callee reading a long double finds
++    // zeros too (wasmos docs/abi.md section 12.2).
 +    uint64_t SlotBytes = PtrVT.getFixedSizeInBits() / 8;
-+    int FI = MF.getFrameInfo().CreateStackObject(SlotBytes, *StackAlign,
++    int FI = MF.getFrameInfo().CreateStackObject(2 * SlotBytes, *StackAlign,
 +                                                 /*isSS=*/false);
 +    FINode = DAG.getFrameIndex(FI, PtrVT);
-+    Chain = DAG.getStore(Chain, DL, DAG.getConstant(0, DL, PtrVT), FINode,
-+                         MachinePointerInfo::getFixedStack(MF, FI, 0));
++    SDValue Zero = DAG.getConstant(0, DL, PtrVT);
++    SDValue Second = DAG.getNode(ISD::ADD, DL, PtrVT, FINode,
++                                 DAG.getConstant(SlotBytes, DL, PtrVT));
++    SDValue Stores[] = {
++        DAG.getStore(Chain, DL, Zero, FINode,
++                     MachinePointerInfo::getFixedStack(MF, FI, 0)),
++        DAG.getStore(Chain, DL, Zero, Second,
++                     MachinePointerInfo::getFixedStack(MF, FI, SlotBytes))};
++    Chain = DAG.getNode(ISD::TokenFactor, DL, MVT::Other, Stores);
    }
  
    if (Callee->getOpcode() == ISD::GlobalAddress) {

@@ -118,6 +118,11 @@ fn syscall_args() {
 }
 
 #[test]
+fn varargs_slots() {
+    check("varargs_slots", b"");
+}
+
+#[test]
 fn cancel_masked() {
     check("cancel_masked", b"");
 }
@@ -133,7 +138,7 @@ fn cancel_disable() {
 }
 
 #[test]
-fn target_header_is_abi_v2_1() {
+fn target_header_is_abi_v2_2() {
     use wasmparser::{Parser, Payload};
 
     let wasm = compile("varargs_null_page");
@@ -150,7 +155,7 @@ fn target_header_is_abi_v2_1() {
     assert_eq!(&data[0..4], b"smli");
     let major = u16::from_le_bytes([data[4], data[5]]);
     let minor = u16::from_le_bytes([data[6], data[7]]);
-    assert_eq!((major, minor), (2, 1), "expected ABI v2.1 target header");
+    assert_eq!((major, minor), (2, 2), "expected ABI v2.2 target header");
 }
 
 /// No call into the compiler runtime goes through a signature-mismatch stub.

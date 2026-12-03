@@ -1,7 +1,7 @@
-/* syscall() reads every argument as a long, but a variadic int takes 4 bytes in the Wasm C
- * ABI's argument buffer. <unistd.h> converts each argument to long first, so calls that pass
- * ints, several of them in a row, reach the kernel unchanged. The syscall numbers come from
- * <asm/unistd.h>, which needs <asm/unistd_64.h> in the sysroot. */
+/* syscall() reads every argument as a long. Since ABI 2.2 every variadic argument takes an
+ * 8-byte slot and an int is sign-extended in it, so calls that pass ints, several of them in a
+ * row, reach the kernel unchanged; with 4-byte slots they arrived shifted. The syscall numbers
+ * come from <asm/unistd.h>, which needs <asm/unistd_64.h> in the sysroot. */
 #include "t.h"
 #include <asm/unistd.h>
 #include <fcntl.h>
