@@ -53,8 +53,12 @@ def fetch_and_patch_libc(
     tmp_archive.unlink(missing_ok=True)
     extracted = tmp_dir / f"libc-{libc_ver}"
     lf_patch = normalize_patch_lf(patch_file, work)
-    # Run `git apply` outside the rust-src git tree so relative paths resolve cleanly.
-    common.run(["git", "apply", "--whitespace=nowarn", str(lf_patch)], cwd=extracted)
+    # Run `git apply` outside the rust-src git tree so relative paths resolve cleanly. The work
+    # dir may sit inside another repository (`build/` of this one): stop git from finding it, or
+    # `git apply` takes paths as relative to that repository's root and skips all of them.
+    env = os.environ.copy()
+    env["GIT_CEILING_DIRECTORIES"] = str(tmp_dir.resolve())
+    common.run(["git", "apply", "--whitespace=nowarn", str(lf_patch)], cwd=extracted, env=env)
     shutil.move(str(extracted), str(dst))
     shutil.rmtree(tmp_dir, ignore_errors=True)
 
