@@ -16,7 +16,7 @@ POSTLINK_TAG="${WASMOS_POSTLINK_TAG:-postlink-0.1.0-abi2-r0}"
 LLVM_TAG="${WASMOS_LLVM_TAG:-llvm-21.1.8-abi2-r0}"
 MUSL_TAG="${WASMOS_MUSL_TAG:-musl-1.2.5-abi2-r0}"
 LIBCXX_TAG="${WASMOS_LIBCXX_TAG:-libcxx-21.1.8-abi2-r0}"
-RUSTC_TAG="${WASMOS_RUSTC_TAG:-rustc-1.94.1-abi2-r0}"
+RUSTC_TAG="${WASMOS_RUSTC_TAG:-rustc-1.99.1-abi2-r0}"
 
 fail() {
     printf 'Error: %s\n' "$*" >&2

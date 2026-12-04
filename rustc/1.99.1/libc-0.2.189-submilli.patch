@@ -1,0 +1,127 @@
+diff --git a/build.rs b/build.rs
+index 67da9c6..b982491 100644
+--- a/build.rs
++++ b/build.rs
+@@ -154,6 +154,7 @@ fn main() {
+     // loongarch64, hexagon, ohos and pauthtest only exist with recent musl
+     if target_arch == "loongarch64"
+         || target_arch == "hexagon"
++        || target_arch == "wasm64"
+         || target_env == "ohos"
+         || target_abi == "pauthtest"
+     {
+diff --git a/src/primitives.rs b/src/primitives.rs
+index 228dbc2..8e345fe 100644
+--- a/src/primitives.rs
++++ b/src/primitives.rs
+@@ -41,7 +41,7 @@ pub type uint32_t = u32;
+ pub type uint64_t = u64;
+ 
+ cfg_if! {
+-    if #[cfg(all(target_arch = "aarch64", not(target_os = "windows")))] {
++    if #[cfg(all(any(target_arch = "aarch64", target_arch = "wasm64"), not(target_os = "windows")))] {
+         /// C `__int128` (a GCC extension that's part of many ABIs)
+         #[deprecated(since = "0.2.184", note = "Use i128 instead.")]
+         pub type __int128 = i128;
+diff --git a/src/unix/linux_like/linux/mod.rs b/src/unix/linux_like/linux/mod.rs
+index a41d03d..85b819d 100644
+--- a/src/unix/linux_like/linux/mod.rs
++++ b/src/unix/linux_like/linux/mod.rs
+@@ -545,7 +545,8 @@ s! {
+             target_arch = "aarch64",
+             target_arch = "riscv64",
+             target_arch = "riscv32",
+-            target_arch = "loongarch64"
++            target_arch = "loongarch64",
++            target_arch = "wasm64"
+         ),
+         repr(align(4))
+     )]
+@@ -561,7 +562,8 @@ s! {
+             target_arch = "aarch64",
+             target_arch = "riscv64",
+             target_arch = "riscv32",
+-            target_arch = "loongarch64"
++            target_arch = "loongarch64",
++            target_arch = "wasm64"
+         )),
+         repr(align(8))
+     )]
+diff --git a/src/unix/linux_like/linux/musl/b64/aarch64/mod.rs b/src/unix/linux_like/linux/musl/b64/aarch64/mod.rs
+index 04bbb8d..6c1705e 100644
+--- a/src/unix/linux_like/linux/musl/b64/aarch64/mod.rs
++++ b/src/unix/linux_like/linux/musl/b64/aarch64/mod.rs
+@@ -74,6 +74,7 @@ s! {
+         pub uc_mcontext: mcontext_t,
+     }
+ 
++    #[cfg(not(target_arch = "wasm64"))]
+     #[repr(align(16))]
+     pub struct mcontext_t {
+         pub fault_address: c_ulong,
+@@ -84,6 +85,14 @@ s! {
+         __reserved: Padding<[u64; 512]>,
+     }
+ 
++    #[cfg(target_arch = "wasm64")]
++    pub struct mcontext_t {
++        pub sp: c_ulong,
++        pub pc: c_ulong,
++        pub fault_address: c_ulong,
++        __reserved: Padding<[c_ulong; 5]>,
++    }
++
+     #[repr(align(8))]
+     pub struct clone_args {
+         pub flags: c_ulonglong,
+@@ -296,8 +305,14 @@ pub const VEOF: usize = 4;
+ pub const POLLWRNORM: c_short = 0x100;
+ pub const POLLWRBAND: c_short = 0x200;
+ 
++#[cfg(not(target_arch = "wasm64"))]
+ pub const MINSIGSTKSZ: size_t = 6144;
++#[cfg(not(target_arch = "wasm64"))]
+ pub const SIGSTKSZ: size_t = 12288;
++#[cfg(target_arch = "wasm64")]
++pub const MINSIGSTKSZ: size_t = 2048;
++#[cfg(target_arch = "wasm64")]
++pub const SIGSTKSZ: size_t = 8192;
+ 
+ pub const MADV_SOFT_OFFLINE: c_int = 101;
+ pub const SYS_io_setup: c_long = 0;
+@@ -556,6 +571,10 @@ pub const SYS_setns: c_long = 268;
+ pub const SYS_sendmmsg: c_long = 269;
+ pub const SYS_process_vm_readv: c_long = 270;
+ pub const SYS_process_vm_writev: c_long = 271;
++#[cfg(target_arch = "wasm64")]
++pub const SYS_riscv_hwprobe: c_long = 258;
++#[cfg(target_arch = "wasm64")]
++pub const SYS_riscv_flush_icache: c_long = 259;
+ pub const SYS_kcmp: c_long = 272;
+ pub const SYS_finit_module: c_long = 273;
+ pub const SYS_sched_setattr: c_long = 274;
+diff --git a/src/unix/linux_like/linux/musl/b64/mod.rs b/src/unix/linux_like/linux/musl/b64/mod.rs
+index 6365dbe..1475631 100644
+--- a/src/unix/linux_like/linux/musl/b64/mod.rs
++++ b/src/unix/linux_like/linux/musl/b64/mod.rs
+@@ -58,7 +58,7 @@ pub const __SIZEOF_PTHREAD_MUTEX_T: usize = 40;
+ pub const __SIZEOF_PTHREAD_BARRIER_T: usize = 32;
+ 
+ cfg_if! {
+-    if #[cfg(target_arch = "aarch64")] {
++    if #[cfg(any(target_arch = "aarch64", target_arch = "wasm64"))] {
+         mod aarch64;
+         pub use self::aarch64::*;
+     } else if #[cfg(target_arch = "mips64")] {
+diff --git a/src/unix/linux_like/linux/musl/mod.rs b/src/unix/linux_like/linux/musl/mod.rs
+index 26a7248..ed91195 100644
+--- a/src/unix/linux_like/linux/musl/mod.rs
++++ b/src/unix/linux_like/linux/musl/mod.rs
+@@ -901,6 +901,7 @@ cfg_if! {
+         target_arch = "loongarch64",
+         // musl-linux ABI for wasm32 follows b64 convention
+         target_arch = "wasm32",
++        target_arch = "wasm64",
+     ))] {
+         mod b64;
+         pub use self::b64::*;

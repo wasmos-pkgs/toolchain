@@ -1,0 +1,235 @@
+diff --git a/compiler/rustc_session/src/filesearch.rs b/compiler/rustc_session/src/filesearch.rs
+index 6ec14665..d54814a4 100644
+--- a/compiler/rustc_session/src/filesearch.rs
++++ b/compiler/rustc_session/src/filesearch.rs
+@@ -158,7 +158,9 @@ pub unsafe fn dll_path(function: *mut std::ffi::c_void) -> Result<PathBuf, Strin
+     unsafe {
+         let mut info = std::mem::zeroed();
+         if libc::dladdr(function, &mut info) == 0 {
+-            return Err("dladdr failed".into());
++            return env::current_exe()
++                .and_then(try_canonicalize)
++                .map_err(|e| format!("dladdr failed: {e}"));
+         }
+         #[cfg(target_os = "cygwin")]
+         let fname_ptr = info.dli_fname.as_ptr();
+diff --git a/compiler/rustc_target/src/spec/mod.rs b/compiler/rustc_target/src/spec/mod.rs
+index 97c8db07..20f95217 100644
+--- a/compiler/rustc_target/src/spec/mod.rs
++++ b/compiler/rustc_target/src/spec/mod.rs
+@@ -1652,6 +1652,7 @@ fn $module() {
+     ("wasm32-wasip3", wasm32_wasip3),
+     ("wasm32-wasip1-threads", wasm32_wasip1_threads),
+     ("wasm32-wali-linux-musl", wasm32_wali_linux_musl),
++    ("wasm64-submilli-linux-musl", wasm64_submilli_linux_musl),
+     ("wasm64-unknown-unknown", wasm64_unknown_unknown),
+ 
+     ("thumbv6m-none-eabi", thumbv6m_none_eabi),
+diff --git a/compiler/rustc_target/src/spec/targets/wasm64_submilli_linux_musl.rs b/compiler/rustc_target/src/spec/targets/wasm64_submilli_linux_musl.rs
+new file mode 100644
+index 00000000..701d2f37
+--- /dev/null
++++ b/compiler/rustc_target/src/spec/targets/wasm64_submilli_linux_musl.rs
+@@ -0,0 +1,57 @@
++//! The `wasm64-submilli-linux-musl` target is a 64-bit WebAssembly (`memory64`)
++//! Linux/musl target for the Submilli WasmOS application kernel.
++
++use crate::spec::{
++    Arch, BinaryFormat, Cc, Env, LinkSelfContainedDefault, LinkerFlavor, Os, PanicStrategy,
++    RelocModel, Target, TargetMetadata, TargetOptions, TlsModel, cvs,
++};
++
++pub(crate) fn target() -> Target {
++    let options = TargetOptions {
++        is_like_wasm: true,
++        binary_format: BinaryFormat::Wasm,
++        os: Os::Linux,
++        env: Env::Musl,
++        vendor: "submilli".into(),
++        families: cvs!["unix"],
++        exe_suffix: "".into(),
++        dll_prefix: "lib".into(),
++        dll_suffix: ".so".into(),
++        dynamic_linking: false,
++        eh_frame_header: false,
++        emit_debug_gdb_scripts: false,
++        generate_arange_section: false,
++        max_atomic_width: Some(64),
++        panic_strategy: PanicStrategy::Abort,
++        relocation_model: RelocModel::Static,
++        singlethread: false,
++        has_thread_local: true,
++        tls_model: TlsModel::LocalExec,
++        disable_redzone: true,
++        linker: Some("wasm64-submilli-linux-musl-rust-linker".into()),
++        linker_flavor: LinkerFlavor::WasmLld(Cc::Yes),
++        link_self_contained: LinkSelfContainedDefault::False,
++        crt_static_default: true,
++        crt_static_respected: true,
++        crt_static_allows_dylibs: false,
++        main_needs_argc_argv: true,
++        entry_name: "__main_argc_argv".into(),
++        features: "+atomics,+bulk-memory,+extended-const,+mutable-globals,+sign-ext,+nontrapping-fptoint,+reference-types,+tail-call".into(),
++        llvm_args: cvs!["-wasm-use-legacy-eh=false"],
++        ..Default::default()
++    };
++
++    Target {
++        llvm_target: "wasm64-unknown-unknown".into(),
++        metadata: TargetMetadata {
++            description: Some("64-bit WebAssembly Linux/musl (Submilli WasmOS)".into()),
++            tier: Some(3),
++            host_tools: Some(false),
++            std: Some(true),
++        },
++        pointer_width: 64,
++        data_layout: "e-m:e-p:64:64-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20".into(),
++        arch: Arch::Wasm64,
++        options,
++    }
++}
+diff --git a/library/Cargo.toml b/library/Cargo.toml
+index 788c990c..b3a76f97 100644
+--- a/library/Cargo.toml
++++ b/library/Cargo.toml
+@@ -85,6 +85,7 @@ rustflags = [
+ rustc-std-workspace-core = { path = 'rustc-std-workspace-core' }
+ rustc-std-workspace-alloc = { path = 'rustc-std-workspace-alloc' }
+ rustc-std-workspace-std = { path = 'rustc-std-workspace-std' }
++libc = { path = 'wasmos-libc' }
+ 
+ # See comments in `library/windows-sys/Cargo.toml` for why this is patched
+ windows-sys = { path = 'windows-sys' }
+diff --git a/library/compiler-builtins/compiler-builtins/src/float/cmp.rs b/library/compiler-builtins/compiler-builtins/src/float/cmp.rs
+index a59365a2..a6e3cf99 100644
+--- a/library/compiler-builtins/compiler-builtins/src/float/cmp.rs
++++ b/library/compiler-builtins/compiler-builtins/src/float/cmp.rs
+@@ -13,7 +13,7 @@
+ // [1]: https://github.com/llvm/llvm-project/blob/0cf3c437c18ed27d9663d87804a9a15ff6874af2/compiler-rt/lib/builtins/fp_compare_impl.inc#L11-L27
+ // [2]: https://gcc.gnu.org/onlinedocs/gccint/Soft-float-library-routines.html#Comparison-functions-1
+ cfg_if! {
+-    if #[cfg(any(target_arch = "aarch64", target_arch = "arm64ec", target_family = "wasm"))] {
++    if #[cfg(any(target_arch = "aarch64", target_arch = "arm64ec", target_family = "wasm", target_arch = "wasm64"))] {
+         // Aarch64 uses `int` rather than a pointer-sized value.
+         // `getCmpLibcallReturnType` for WASM is always set to i32.
+         pub type CmpResult = i32;
+diff --git a/library/panic_unwind/src/lib.rs b/library/panic_unwind/src/lib.rs
+index 3f409be0..0ec17ae8 100644
+--- a/library/panic_unwind/src/lib.rs
++++ b/library/panic_unwind/src/lib.rs
+@@ -37,7 +37,7 @@
+         target_os = "psp",
+         target_os = "xous",
+         target_os = "solid_asp3",
+-        all(target_family = "unix", not(any(target_os = "espidf", target_os = "nuttx"))),
++        all(target_family = "unix", not(any(target_os = "espidf", target_os = "nuttx", target_arch = "wasm64"))),
+         all(target_vendor = "fortanix", target_env = "sgx"),
+         target_family = "wasm",
+     ) => {
+diff --git a/library/std/src/os/linux/raw.rs b/library/std/src/os/linux/raw.rs
+index 6f2da15a..70d468aa 100644
+--- a/library/std/src/os/linux/raw.rs
++++ b/library/std/src/os/linux/raw.rs
+@@ -237,7 +237,8 @@ pub struct stat {
+     target_arch = "s390x",
+     target_arch = "sparc64",
+     target_arch = "riscv64",
+-    target_arch = "riscv32"
++    target_arch = "riscv32",
++    target_arch = "wasm64"
+ ))]
+ mod arch {
+     #[stable(feature = "raw_ext", since = "1.1.0")]
+diff --git a/library/std/src/sys/personality/mod.rs b/library/std/src/sys/personality/mod.rs
+index 31bd457a..55354c3e 100644
+--- a/library/std/src/sys/personality/mod.rs
++++ b/library/std/src/sys/personality/mod.rs
+@@ -14,7 +14,7 @@
+ 
+ #[cfg(not(any(test, doctest)))]
+ cfg_select! {
+-    any(target_env = "msvc", target_family = "wasm") => {
++    any(target_env = "msvc", target_family = "wasm", target_arch = "wasm64") => {
+         // This is required by the compiler to exist (e.g., it's a lang item),
+         // but it's never actually called by the compiler because
+         // __CxxFrameHandler3 (msvc) / __gxx_wasm_personality_v0 (wasm) is the
+diff --git a/library/stdarch/crates/core_arch/src/mod.rs b/library/stdarch/crates/core_arch/src/mod.rs
+index 2483d07b..799cd3c1 100644
+--- a/library/stdarch/crates/core_arch/src/mod.rs
++++ b/library/stdarch/crates/core_arch/src/mod.rs
+@@ -212,9 +212,9 @@ pub mod wasm32 {
+     /// See the [module documentation](../index.html) for more details.
+     #[cfg(any(target_arch = "wasm64", doc))]
+     #[doc(cfg(target_arch = "wasm64"))]
+-    #[unstable(feature = "simd_wasm64", issue = "90599")]
++    #[stable(feature = "simd_wasm64", since = "1.99.1")]
+     pub mod wasm64 {
+-        #[unstable(feature = "simd_wasm64", issue = "90599")]
++        #[stable(feature = "simd_wasm64", since = "1.99.1")]
+         pub use crate::core_arch::wasm32::*;
+     }
+ 
+@@ -357,8 +357,8 @@ pub mod hexagon {
+ #[doc(cfg(any(target_arch = "riscv64")))]
+ mod riscv64;
+ 
+-#[cfg(any(target_family = "wasm", doc))]
+-#[doc(cfg(target_family = "wasm"))]
++#[cfg(any(target_family = "wasm", target_arch = "wasm64", doc))]
++#[doc(cfg(any(target_family = "wasm", target_arch = "wasm64")))]
+ mod wasm32;
+ 
+ #[cfg(any(target_arch = "mips", target_arch = "mips64", doc))]
+diff --git a/library/unwind/src/lib.rs b/library/unwind/src/lib.rs
+index 69b5e81a..19d905c2 100644
+--- a/library/unwind/src/lib.rs
++++ b/library/unwind/src/lib.rs
+@@ -22,6 +22,7 @@
+         target_os = "none",
+         target_os = "espidf",
+         target_os = "nuttx",
++        target_arch = "wasm64",
+     ) => {
+         // These "unix" family members do not have unwinder.
+     }
+@@ -63,7 +64,7 @@
+ #[link(name = "unwind")]
+ unsafe extern "C" {}
+ 
+-#[cfg(all(target_env = "musl", not(target_abi = "pauthtest")))]
++#[cfg(all(target_env = "musl", not(target_abi = "pauthtest"), not(target_arch = "wasm64")))]
+ cfg_select! {
+     all(feature = "llvm-libunwind", feature = "system-llvm-libunwind") => {
+         compile_error!("`llvm-libunwind` and `system-llvm-libunwind` cannot be enabled at the same time");
+diff --git a/src/bootstrap/src/core/config/target_selection.rs b/src/bootstrap/src/core/config/target_selection.rs
+index 4835755d..d61299b5 100644
+--- a/src/bootstrap/src/core/config/target_selection.rs
++++ b/src/bootstrap/src/core/config/target_selection.rs
+@@ -105,7 +105,7 @@ pub fn is_cygwin(&self) -> bool {
+     }
+ 
+     pub fn needs_crt_begin_end(&self) -> bool {
+-        self.contains("musl") && !self.contains("unikraft")
++        self.contains("musl") && !self.contains("unikraft") && !self.contains("submilli")
+     }
+ 
+     /// Path to the file defining the custom target, if any.
+diff --git a/src/bootstrap/src/lib.rs b/src/bootstrap/src/lib.rs
+index eb68daa0..b472537e 100644
+--- a/src/bootstrap/src/lib.rs
++++ b/src/bootstrap/src/lib.rs
+@@ -1338,10 +1338,12 @@ fn is_lld_direct_linker(&self, target: TargetSelection) -> bool {
+ 
+     /// Returns if this target should statically link the C runtime, if specified
+     fn crt_static(&self, target: TargetSelection) -> Option<bool> {
+-        if target.contains("pc-windows-msvc") {
++        if let Some(crt_static) = self.config.target_config.get(&target).and_then(|t| t.crt_static) {
++            Some(crt_static)
++        } else if target.contains("pc-windows-msvc") {
+             Some(true)
+         } else {
+-            self.config.target_config.get(&target).and_then(|t| t.crt_static)
++            None
+         }
+     }
+ 

@@ -220,7 +220,10 @@ def build_linux_wasm64(
             dirs = sorted((REPO_ROOT / kind).glob("*/tool.toml"))
             if not dirs:
                 raise SystemExit(f"Missing {kind}/*/tool.toml")
-            dep_cfg = common.load_tool_toml(dirs[-1].parent)
+            # The host rustc must be this very version: it compiles these sources
+            # and its target std .rlibs are bundled as they are.
+            dep_dir = TOOL_DIR if kind == "rustc" else dirs[-1].parent
+            dep_cfg = common.load_tool_toml(dep_dir)
             dep_tag = common.release_tag(dep_cfg)
             suffix = "wasm64" if kind in ("musl", "libcxx") else hid
             dest = tc_prefix / "rustc" if kind == "rustc" else tc_prefix
