@@ -2,7 +2,7 @@
 name = "rustc"
 upstream_version = "1.99.1"
 abi = 2
-rev = 0
+rev = 1
 description = "Rust 1.99.1 compiler and precompiled std/proc_macro/test with built-in wasm64-submilli-linux-musl target"
 upstream_repo = "https://github.com/rust-lang/rust.git"
 upstream_tag = "1.99.1"

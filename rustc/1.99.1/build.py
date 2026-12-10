@@ -182,7 +182,7 @@ while i < len(args):
         out.append("webassembly ipo bitreader bitwriter linker asmparser lto coverage instrumentation all-targets")
     elif a == "--cxxflags":
         out.append(
-            f"-I{{INC_DIR}} -std=c++17 -Os -ffunction-sections -fdata-sections "
+            f"-I{{INC_DIR}} -std=c++17 -Os -fPIC -ffunction-sections -fdata-sections "
             "-fno-exceptions -funwind-tables -fno-rtti "
             "-D_GNU_SOURCE -D__STDC_CONSTANT_MACROS -D__STDC_FORMAT_MACROS -D__STDC_LIMIT_MACROS "
             "-DLLVM_BUILD_STATIC"
@@ -388,10 +388,13 @@ stacker = {{ path = "{toml_path(st_dir)}" }}
     env["CC_wasm64_submilli_linux_musl"] = str(tc_prefix / f"bin/{TRIPLE}-clang")
     env["CXX_wasm64_submilli_linux_musl"] = str(tc_prefix / f"bin/{TRIPLE}-clang++")
     env["AR_wasm64_submilli_linux_musl"] = str(tc_prefix / f"bin/{TRIPLE}-ar")
+    env["CFLAGS_wasm64_submilli_linux_musl"] = "-fPIC"
+    env["CXXFLAGS_wasm64_submilli_linux_musl"] = "-fPIC"
     env["CARGO_TARGET_WASM64_SUBMILLI_LINUX_MUSL_LINKER"] = str(tc_prefix / f"bin/{TRIPLE}-rust-linker")
     env["CARGO_PROFILE_RELEASE_OPT_LEVEL"] = "s"
     env["CARGO_PROFILE_RELEASE_CODEGEN_UNITS"] = "16"
-    env["RUSTFLAGS"] = "-C link-arg=-Wl,--gc-sections"
+    # Build rustc as a dynamically-linked PIE against libc.so so self-hosted rustc can dlopen() proc-macro .so crates.
+    env["RUSTFLAGS"] = "-C target-feature=-crt-static -C link-arg=-Wl,--gc-sections"
 
     common.run(
         [
@@ -418,21 +421,85 @@ stacker = {{ path = "{toml_path(st_dir)}" }}
     if not built_bin.is_file():
         raise SystemExit(f"Expected cross-compiled rustc not found: {built_bin}")
 
+    # Collect rustc_private rlibs (`rustc_*` and `thin_vec`) built for `rustc-main` so
+    # `clippy` and `rustfmt` resolve `extern crate rustc_*;` cleanly without conflicting
+    # with their own direct Cargo dependencies.
+    rustc_deps_dir = target_dir / TRIPLE / "release/deps"
+    rustc_private_dir = work / "rustc-private-libs"
+    if rustc_private_dir.exists():
+        shutil.rmtree(rustc_private_dir)
+    rustc_private_dir.mkdir(parents=True, exist_ok=True)
+    for rlib in rustc_deps_dir.glob("*.rlib"):
+        if rlib.name.startswith(("librustc_", "libthin_vec-")):
+            os.symlink(rlib, rustc_private_dir / rlib.name)
+
+    tools_target_dir = work / "target-tools-linux-wasm64"
+    tools_env = env.copy()
+    tools_env["RUSTFLAGS"] = (
+        f"-C target-feature=-crt-static -C link-arg=-Wl,--gc-sections "
+        f"-L crate={rustc_private_dir} -L dependency={rustc_deps_dir} "
+        f"-L native={llvm_dev / 'lib'} -L native={tc_prefix / 'sysroot/lib'}"
+    )
+    common.run(
+        [
+            str(host_cargo),
+            "build",
+            "--release",
+            "--target",
+            TRIPLE,
+            "--manifest-path",
+            str(rust_src / "Cargo.toml"),
+            "--target-dir",
+            str(tools_target_dir),
+            "-p",
+            "clippy",
+            "--bin",
+            "clippy-driver",
+            "--bin",
+            "cargo-clippy",
+            "-p",
+            "rustfmt-nightly",
+            "--bin",
+            "rustfmt",
+            "--bin",
+            "cargo-fmt",
+        ],
+        env=tools_env,
+    )
+
     pkg_stage = work / "stage-linux-wasm64"
     if pkg_stage.exists():
         shutil.rmtree(pkg_stage)
-    dst_rustc = pkg_stage / "bin/rustc"
-    dst_rustc.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(built_bin, dst_rustc)
-    common.run([
-        str(tc_prefix / f"bin/{TRIPLE}-strip"),
-        "--strip-debug",
-        "--keep-section=submilli.target",
-        str(dst_rustc),
-    ])
-    if dst_rustc.read_bytes()[:4] != b"\x00asm":
-        raise SystemExit(f"Cross-compiled rustc is not Wasm: {dst_rustc}")
-    dst_rustc.chmod(0o755)
+    (pkg_stage / "bin").mkdir(parents=True, exist_ok=True)
+
+    staged_bins = [
+        ("rustc", built_bin, True),
+        ("clippy-driver", tools_target_dir / TRIPLE / "release/clippy-driver", True),
+        ("cargo-clippy", tools_target_dir / TRIPLE / "release/cargo-clippy", False),
+        ("rustfmt", tools_target_dir / TRIPLE / "release/rustfmt", False),
+        ("cargo-fmt", tools_target_dir / TRIPLE / "release/cargo-fmt", False),
+    ]
+    for bin_name, src_bin, require_dylink in staged_bins:
+        if not src_bin.is_file():
+            raise SystemExit(f"Expected cross-compiled {bin_name} not found: {src_bin}")
+        dst_bin = pkg_stage / "bin" / bin_name
+        shutil.copy2(src_bin, dst_bin)
+        common.run([
+            str(tc_prefix / f"bin/{TRIPLE}-strip"),
+            "--strip-debug",
+            "--keep-section=submilli.target",
+            "--keep-section=dylink.0",
+            str(dst_bin),
+        ])
+        if dst_bin.read_bytes()[:4] != b"\x00asm":
+            raise SystemExit(f"Cross-compiled {bin_name} is not Wasm: {dst_bin}")
+        custom_secs = _parse_wasm_custom_sections(dst_bin)
+        if "submilli.target" not in custom_secs:
+            raise SystemExit(f"Cross-compiled {bin_name} missing submilli.target section: {custom_secs}")
+        if require_dylink and "dylink.0" not in custom_secs:
+            raise SystemExit(f"Cross-compiled {bin_name} must be dynamically-linked PIE (missing dylink.0): {custom_secs}")
+        dst_bin.chmod(0o755)
+        print(f"Staged wasm64 {bin_name} -> {dst_bin} ({dst_bin.stat().st_size} bytes, dylink={'dylink.0' in custom_secs})", flush=True)
 
     # Bundle precompiled wasm64-submilli-linux-musl target std/core/alloc/proc_macro/test .rlibs
     src_rustlib = tc_prefix / "rustc/lib/rustlib" / TRIPLE / "lib"
@@ -472,6 +539,77 @@ def _read_uleb128(data: bytes, pos: int) -> tuple[int, int]:
         if (b & 0x80) == 0:
             return val, pos
         shift += 7
+
+
+def _parse_wasm_custom_sections(wasm_path: pathlib.Path) -> set[str]:
+    """Return the set of custom section names present in a Wasm module."""
+    data = wasm_path.read_bytes()
+    if data[:8] != b"\x00asm\x01\x00\x00\x00":
+        raise SystemExit(f"Not a valid Wasm binary: {wasm_path}")
+    names: set[str] = set()
+    pos = 8
+    while pos < len(data):
+        sec_id = data[pos]
+        pos += 1
+        sec_len, pos = _read_uleb128(data, pos)
+        sec_end = pos + sec_len
+        if sec_id == 0:
+            nlen, p = _read_uleb128(data, pos)
+            names.add(data[p : p + nlen].decode("utf-8", errors="replace"))
+        pos = sec_end
+    return names
+
+
+def _find_imported_global_idx(wasm_path: pathlib.Path, mod_name: str, field_name: str) -> int:
+    """Return the global index of imported global `(mod_name, field_name)` in a Wasm object."""
+    data = wasm_path.read_bytes()
+    if data[:8] != b"\x00asm\x01\x00\x00\x00":
+        raise SystemExit(f"Not a valid Wasm binary: {wasm_path}")
+    pos = 8
+    while pos < len(data):
+        sec_id = data[pos]
+        pos += 1
+        sec_len, pos = _read_uleb128(data, pos)
+        sec_end = pos + sec_len
+        if sec_id == 2:  # Import section
+            count, p = _read_uleb128(data, pos)
+            global_idx = 0
+            for _ in range(count):
+                mlen, p = _read_uleb128(data, p)
+                mname = data[p : p + mlen].decode("utf-8", errors="replace")
+                p += mlen
+                flen, p = _read_uleb128(data, p)
+                fname = data[p : p + flen].decode("utf-8", errors="replace")
+                p += flen
+                kind = data[p]
+                p += 1
+                if kind == 0:  # func
+                    _, p = _read_uleb128(data, p)
+                elif kind == 1:  # table
+                    p += 1  # elemtype
+                    flags = data[p]
+                    p += 1
+                    _, p = _read_uleb128(data, p)
+                    if flags & 1:
+                        _, p = _read_uleb128(data, p)
+                elif kind == 2:  # memory
+                    flags = data[p]
+                    p += 1
+                    _, p = _read_uleb128(data, p)
+                    if flags & 1:
+                        _, p = _read_uleb128(data, p)
+                elif kind == 3:  # global
+                    p += 2  # valtype + mutability
+                    if mname == mod_name and fname == field_name:
+                        return global_idx
+                    global_idx += 1
+                elif kind == 4:  # tag
+                    p += 1  # attribute
+                    _, p = _read_uleb128(data, p)
+                else:
+                    raise SystemExit(f"Unsupported Wasm import kind {kind} in {wasm_path}")
+        pos = sec_end
+    raise SystemExit(f"Imported global {mod_name}.{field_name} not found in {wasm_path}")
 
 
 def _parse_wasm_metadata(wasm_path: pathlib.Path) -> tuple[dict[str, tuple[int, int]], list[tuple[str, str]]]:
@@ -979,10 +1117,11 @@ fn main() {
             raise SystemExit(
                 f"Rust object {obj_smoke} missing required target feature '+{req_feat}': {obj_features}"
             )
+    obj_sp_idx = _find_imported_global_idx(obj_smoke, "env", "__stack_pointer")
     _verify_wasm_disasm(
         llvm_objdump,
         obj_smoke,
-        sp_global_idx=0,
+        sp_global_idx=obj_sp_idx,
         tls_global_idx=None,
         require_atomics=True,
         allowed_sp_readonly_funcs=set(),
@@ -1016,6 +1155,90 @@ fn main() {
         f"atomics, native TLS, no red zone, libc v2 signal layouts verified)",
         flush=True,
     )
+
+    # Smoke-test proc-macro .so, cdylib .so, and dynamically-linked PIE compilation for wasm64-submilli-linux-musl.
+    pm_rs = smoke_dir / "smoke_macro.rs"
+    pm_rs.write_text(
+        "extern crate proc_macro;\n"
+        "use proc_macro::TokenStream;\n"
+        "#[proc_macro]\n"
+        'pub fn answer(_input: TokenStream) -> TokenStream { "42".parse().unwrap() }\n',
+        encoding="utf-8",
+    )
+    pm_so = smoke_dir / "libsmoke_macro.so"
+    common.run(
+        [
+            str(pkg_stage / "bin" / f"rustc{sfx}"),
+            "--target",
+            TRIPLE,
+            "--crate-type=proc-macro",
+            "--crate-name=smoke_macro",
+            "-C",
+            f"linker={linker_bin}",
+            str(pm_rs),
+            "-o",
+            str(pm_so),
+        ],
+        env=env,
+    )
+    pm_exports, _ = _parse_wasm_metadata(pm_so)
+    pm_secs = _parse_wasm_custom_sections(pm_so)
+    for req_sec in ("dylink.0", ".rustc", "submilli.target"):
+        if req_sec not in pm_secs:
+            raise SystemExit(f"Proc-macro {pm_so} missing custom section '{req_sec}': {pm_secs}")
+    pm_decls = [k for k, v in pm_exports.items() if k.startswith("__rustc_proc_macro_decls_") and v[0] == 3]
+    if not pm_decls:
+        raise SystemExit(f"Proc-macro {pm_so} missing __rustc_proc_macro_decls_* global export: {pm_exports}")
+    print(f"Proc-macro smoke test OK -> {pm_so} ({pm_so.stat().st_size} bytes; decl={pm_decls[0]})", flush=True)
+
+    cdylib_rs = smoke_dir / "smoke_cdylib.rs"
+    cdylib_rs.write_text(
+        '#[unsafe(no_mangle)] pub extern "C" fn wasmos_cdylib_add(a: i64, b: i64) -> i64 { a + b }\n',
+        encoding="utf-8",
+    )
+    cdylib_so = smoke_dir / "libsmoke_cdylib.so"
+    common.run(
+        [
+            str(pkg_stage / "bin" / f"rustc{sfx}"),
+            "--target",
+            TRIPLE,
+            "--crate-type=cdylib",
+            "-C",
+            "target-feature=-crt-static",
+            "-C",
+            f"linker={linker_bin}",
+            str(cdylib_rs),
+            "-o",
+            str(cdylib_so),
+        ],
+        env=env,
+    )
+    cdylib_exports, _ = _parse_wasm_metadata(cdylib_so)
+    cdylib_secs = _parse_wasm_custom_sections(cdylib_so)
+    if "dylink.0" not in cdylib_secs or cdylib_exports.get("wasmos_cdylib_add", (None,))[0] != 0:
+        raise SystemExit(f"cdylib smoke test failed: secs={cdylib_secs} exports={cdylib_exports}")
+    print(f"cdylib smoke test OK -> {cdylib_so} ({cdylib_so.stat().st_size} bytes)", flush=True)
+
+    pie_out = smoke_dir / "hello_pie"
+    common.run(
+        [
+            str(pkg_stage / "bin" / f"rustc{sfx}"),
+            "--target",
+            TRIPLE,
+            "-C",
+            "target-feature=-crt-static",
+            "-C",
+            f"linker={linker_bin}",
+            str(smoke_rs),
+            "-o",
+            str(pie_out),
+        ],
+        env=env,
+    )
+    pie_secs = _parse_wasm_custom_sections(pie_out)
+    if "dylink.0" not in pie_secs or "submilli.target" not in pie_secs:
+        raise SystemExit(f"PIE smoke test failed: secs={pie_secs}")
+    print(f"PIE smoke test OK -> {pie_out} ({pie_out.stat().st_size} bytes)", flush=True)
 
     meta = {
         "name": cfg["name"],

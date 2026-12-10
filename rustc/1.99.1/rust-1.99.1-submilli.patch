@@ -1,3 +1,37 @@
+diff --git a/compiler/rustc_codegen_ssa/src/back/linker.rs b/compiler/rustc_codegen_ssa/src/back/linker.rs
+index 00000000..11111111
+--- a/compiler/rustc_codegen_ssa/src/back/linker.rs
++++ b/compiler/rustc_codegen_ssa/src/back/linker.rs
+@@ -1341,6 +1341,28 @@ impl<'a> Linker for WasmLd<'a> {
+         _crate_type: CrateType,
+         _out_filename: &Path,
+     ) {
++        if self.sess.target.os == Os::Linux && self.is_cc() {
++            match output_kind {
++                LinkOutputKind::StaticNoPicExe | LinkOutputKind::StaticPicExe => {
++                    self.cc_arg("-static");
++                }
++                LinkOutputKind::DynamicPicExe => {
++                    self.cc_arg("-pie");
++                    self.link_arg("--no-export-dynamic");
++                }
++                LinkOutputKind::DynamicNoPicExe => {
++                    self.cc_arg("-no-pie");
++                    self.link_arg("--no-export-dynamic");
++                }
++                LinkOutputKind::DynamicDylib | LinkOutputKind::StaticDylib => {
++                    self.cc_arg("-shared");
++                    self.link_arg("--no-export-dynamic");
++                }
++                LinkOutputKind::WasiReactorExe => {
++                    self.link_args(&["--entry", "_initialize"]);
++                }
++            }
++            return;
++        }
+         match output_kind {
+             LinkOutputKind::DynamicNoPicExe
+             | LinkOutputKind::DynamicPicExe
 diff --git a/compiler/rustc_session/src/filesearch.rs b/compiler/rustc_session/src/filesearch.rs
 index 6ec14665..d54814a4 100644
 --- a/compiler/rustc_session/src/filesearch.rs
@@ -30,7 +64,7 @@ new file mode 100644
 index 00000000..701d2f37
 --- /dev/null
 +++ b/compiler/rustc_target/src/spec/targets/wasm64_submilli_linux_musl.rs
-@@ -0,0 +1,57 @@
+@@ -0,0 +1,59 @@
 +//! The `wasm64-submilli-linux-musl` target is a 64-bit WebAssembly (`memory64`)
 +//! Linux/musl target for the Submilli WasmOS application kernel.
 +
@@ -50,13 +84,15 @@ index 00000000..701d2f37
 +        exe_suffix: "".into(),
 +        dll_prefix: "lib".into(),
 +        dll_suffix: ".so".into(),
-+        dynamic_linking: false,
++        dynamic_linking: true,
++        position_independent_executables: true,
++        has_rpath: true,
 +        eh_frame_header: false,
 +        emit_debug_gdb_scripts: false,
 +        generate_arange_section: false,
 +        max_atomic_width: Some(64),
 +        panic_strategy: PanicStrategy::Abort,
-+        relocation_model: RelocModel::Static,
++        relocation_model: RelocModel::Pic,
 +        singlethread: false,
 +        has_thread_local: true,
 +        tls_model: TlsModel::LocalExec,
@@ -79,7 +115,7 @@ index 00000000..701d2f37
 +        metadata: TargetMetadata {
 +            description: Some("64-bit WebAssembly Linux/musl (Submilli WasmOS)".into()),
 +            tier: Some(3),
-+            host_tools: Some(false),
++            host_tools: Some(true),
 +            std: Some(true),
 +        },
 +        pointer_width: 64,

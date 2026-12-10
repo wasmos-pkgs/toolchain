@@ -95,7 +95,7 @@ def create_relocatable_wrappers(prefix: pathlib.Path, target_is_windows: bool) -
         )
         write_cmd(
             bin_dir / f"{TRIPLE}-rust-linker.cmd",
-            f'@echo off\n"%~dp0..\\llvm\\bin\\clang.exe" -static %* --target={TRIPLE} --sysroot="%~dp0..\\sysroot" "%~dp0..\\sysroot\\lib\\libclang_rt.builtins-wasm64.a"\n',
+            f'@echo off\nsetlocal\nset "MODE=-static"\nfor %%A in (%*) do (\n  if "%%~A"=="-shared" set "MODE="\n  if "%%~A"=="-pie" set "MODE="\n  if "%%~A"=="-no-pie" set "MODE="\n  if "%%~A"=="-static" set "MODE="\n  set "_ARG=%%~A"\n  call :check_rsp\n)\n"%~dp0..\\llvm\\bin\\clang.exe" %MODE% %* --target={TRIPLE} --sysroot="%~dp0..\\sysroot" "%~dp0..\\sysroot\\lib\\libclang_rt.builtins-wasm64.a"\nexit /b %ERRORLEVEL%\n:check_rsp\nif not "%_ARG:~0,1%"=="@" exit /b 0\nset "_RSP=%_ARG:~1%"\nif not exist "%_RSP%" exit /b 0\nfindstr /X /C:"-shared" /C:"-pie" /C:"-no-pie" /C:"-static" /C:"\\"-shared\\"" /C:"\\"-pie\\"" /C:"\\"-no-pie\\"" /C:"\\"-static\\"" "%_RSP%" >nul 2>&1\nif not errorlevel 1 set "MODE="\nexit /b 0\n',
         )
         for short, llvm_tool in {
             "ar": "llvm-ar.exe",
@@ -132,7 +132,23 @@ exec "$DIR/llvm/bin/clang" --target={TRIPLE} --sysroot="$DIR/sysroot" -E "$@"
 """
     rust_linker_script = f"""#!/bin/sh
 DIR="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
-exec "$DIR/llvm/bin/clang" -static "$@" --target={TRIPLE} --sysroot="$DIR/sysroot" "$DIR/sysroot/lib/libclang_rt.builtins-wasm64.a"
+mode="-static"
+for arg in "$@"; do
+  case "$arg" in
+    -shared|-pie|-no-pie|-static|-Wl,-shared|-Wl,-pie)
+      mode=""
+      break
+      ;;
+    @*)
+      rsp="${{arg#@}}"
+      if [ -f "$rsp" ] && grep -qE '^"?-(shared|pie|no-pie|static)"?$' "$rsp"; then
+        mode=""
+        break
+      fi
+      ;;
+  esac
+done
+exec "$DIR/llvm/bin/clang" $mode "$@" --target={TRIPLE} --sysroot="$DIR/sysroot" "$DIR/sysroot/lib/libclang_rt.builtins-wasm64.a"
 """
     for name in ("clang", "gcc", "cc"):
         write_exec(bin_dir / f"{TRIPLE}-{name}", cc_script)
@@ -248,8 +264,8 @@ def main() -> None:
             f"-DCMAKE_RANLIB={tc_prefix / f'bin/{TRIPLE}-ranlib'}",
             f"-DCMAKE_NM={tc_prefix / f'bin/{TRIPLE}-nm'}",
             f"-DCMAKE_STRIP={tc_prefix / f'bin/{TRIPLE}-strip'}",
-            "-DCMAKE_C_FLAGS=-Os -ffunction-sections -fdata-sections",
-            "-DCMAKE_CXX_FLAGS=-Os -ffunction-sections -fdata-sections -DCLANG_BUILD_STATIC -DLLVM_BUILD_STATIC",
+            "-DCMAKE_C_FLAGS=-Os -fPIC -ffunction-sections -fdata-sections",
+            "-DCMAKE_CXX_FLAGS=-Os -fPIC -ffunction-sections -fdata-sections -DCLANG_BUILD_STATIC -DLLVM_BUILD_STATIC",
             "-DCMAKE_EXE_LINKER_FLAGS=-static -Wl,--gc-sections",
             "-DCMAKE_SKIP_RPATH=ON",
             "-DCMAKE_BUILD_WITH_INSTALL_RPATH=ON",
@@ -260,7 +276,7 @@ def main() -> None:
             f"-DLLVM_TABLEGEN={native_build / 'bin/llvm-tblgen'}",
             f"-DCLANG_TABLEGEN={native_build / 'bin/clang-tblgen'}",
             f"-DLLVM_NATIVE_TOOL_DIR={native_build / 'bin'}",
-            "-DLLVM_ENABLE_PIC=OFF",
+            "-DLLVM_ENABLE_PIC=ON",
             "-DLLVM_ENABLE_THREADS=ON",
             "-DLLVM_ENABLE_ASSERTIONS=OFF",
             "-DLLVM_INCLUDE_TESTS=OFF",
