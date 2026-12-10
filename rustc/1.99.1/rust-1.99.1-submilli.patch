@@ -32,6 +32,22 @@ index 00000000..11111111
          match output_kind {
              LinkOutputKind::DynamicNoPicExe
              | LinkOutputKind::DynamicPicExe
+diff --git a/compiler/rustc_interface/src/passes.rs b/compiler/rustc_interface/src/passes.rs
+index 00000000..11111111
+--- a/compiler/rustc_interface/src/passes.rs
++++ b/compiler/rustc_interface/src/passes.rs
+@@ -276,7 +276,10 @@
+         }
+     }
+ 
+-    if is_proc_macro_crate && sess.target.is_like_wasm && !sess.opts.unstable_opts.wasm_proc_macros
++    if is_proc_macro_crate
++        && sess.target.is_like_wasm
++        && sess.target.vendor.as_ref() != "submilli"
++        && !sess.opts.unstable_opts.wasm_proc_macros
+     {
+         sess.dcx().emit_err(diagnostics::UnstableWasmProcMacro);
+     }
 diff --git a/compiler/rustc_session/src/filesearch.rs b/compiler/rustc_session/src/filesearch.rs
 index 6ec14665..d54814a4 100644
 --- a/compiler/rustc_session/src/filesearch.rs
