@@ -2,7 +2,7 @@ diff --git a/compiler/rustc_codegen_ssa/src/back/linker.rs b/compiler/rustc_code
 index 00000000..11111111
 --- a/compiler/rustc_codegen_ssa/src/back/linker.rs
 +++ b/compiler/rustc_codegen_ssa/src/back/linker.rs
-@@ -1341,6 +1341,28 @@ impl<'a> Linker for WasmLd<'a> {
+@@ -1341,6 +1341,29 @@ impl<'a> Linker for WasmLd<'a> {
          _crate_type: CrateType,
          _out_filename: &Path,
      ) {
