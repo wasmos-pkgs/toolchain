@@ -444,6 +444,7 @@ stacker = {{ path = "{toml_path(st_dir)}" }}
         if crate_name in compiler_crates:
             os.symlink(rlib, rustc_private_dir / rlib.name)
 
+    rustc_host_deps_dir = target_dir / "release/deps"
     rustc_llvm_out_flags = " ".join(
         f"-L native={p}"
         for p in sorted((target_dir / TRIPLE / "release/build").glob("rustc_llvm-*/out"))
@@ -455,6 +456,7 @@ stacker = {{ path = "{toml_path(st_dir)}" }}
         f"-C target-feature=-crt-static -C link-arg=-Wl,--gc-sections "
         f"-C link-arg=-Wl,--no-export-dynamic "
         f"-L crate={rustc_private_dir} -L dependency={rustc_deps_dir} "
+        f"-L dependency={rustc_host_deps_dir} "
         f"{rustc_llvm_out_flags} "
         f"-L native={llvm_dev / 'lib'} -L native={tc_prefix / 'sysroot/lib'}"
     )
