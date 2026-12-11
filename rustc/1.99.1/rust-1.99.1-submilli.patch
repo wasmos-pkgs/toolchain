@@ -2,36 +2,41 @@ diff --git a/compiler/rustc_codegen_ssa/src/back/linker.rs b/compiler/rustc_code
 index 00000000..11111111
 --- a/compiler/rustc_codegen_ssa/src/back/linker.rs
 +++ b/compiler/rustc_codegen_ssa/src/back/linker.rs
-@@ -1341,6 +1341,29 @@ impl<'a> Linker for WasmLd<'a> {
-         _crate_type: CrateType,
-         _out_filename: &Path,
-     ) {
-+        if self.sess.target.os == Os::Linux && self.is_cc() {
-+            match output_kind {
-+                LinkOutputKind::StaticNoPicExe | LinkOutputKind::StaticPicExe => {
-+                    self.cc_arg("-static");
-+                }
-+                LinkOutputKind::DynamicPicExe => {
-+                    self.cc_arg("-pie");
-+                    self.link_arg("--no-export-dynamic");
-+                }
-+                LinkOutputKind::DynamicNoPicExe => {
-+                    self.cc_arg("-no-pie");
-+                    self.link_arg("--no-export-dynamic");
-+                }
-+                LinkOutputKind::DynamicDylib | LinkOutputKind::StaticDylib => {
-+                    self.cc_arg("-shared");
-+                    self.link_arg("--no-export-dynamic");
-+                }
-+                LinkOutputKind::WasiReactorExe => {
-+                    self.link_args(&["--entry", "_initialize"]);
-+                }
-+            }
-+            return;
-+        }
+@@ -518,7 +518,10 @@ impl<'a> Linker for GccLinker<'a> {
          match output_kind {
-             LinkOutputKind::DynamicNoPicExe
-             | LinkOutputKind::DynamicPicExe
+             LinkOutputKind::DynamicNoPicExe => {
+                 // noop on windows w/ gcc, warning w/ clang
+-                if !self.is_ld && self.is_gnu && !self.sess.target.is_like_windows {
++                if !self.is_ld
++                    && (self.is_gnu || (self.sess.target.is_like_wasm && self.sess.target.os == Os::Linux))
++                    && !self.sess.target.is_like_windows
++                {
+                     self.cc_arg("-no-pie");
+                 }
+             }
+@@ -561,6 +564,22 @@ impl<'a> Linker for GccLinker<'a> {
+             }
+         }
+ 
++        // On wasm64-submilli-linux-musl, `wasm-ld --submilli -pie` defaults to
++        // `--export-dynamic` for C/Python plugin hosts. Large Rust PIEs (like
++        // `rustc` itself) have hundreds of thousands of internal symbols that
++        // would exceed Wasm's `MAX_WASM_TYPE_SIZE` (1_000_000) export limit
++        // unless `--no-export-dynamic` is passed by default (matching ELF ld).
++        if self.sess.target.is_like_wasm
++            && self.sess.target.os == Os::Linux
++            && matches!(
++                output_kind,
++                LinkOutputKind::DynamicPicExe | LinkOutputKind::DynamicNoPicExe
++            )
++            && !self.sess.opts.unstable_opts.export_executable_symbols
++        {
++            self.link_arg("--no-export-dynamic");
++        }
++
+         // VxWorks compiler driver introduced `--static-crt` flag specifically for rustc,
+         // it switches linking for libc and similar system libraries to static without using
+         // any `#[link]` attributes in the `libc` crate, see #72782 for details.
 diff --git a/compiler/rustc_interface/src/passes.rs b/compiler/rustc_interface/src/passes.rs
 index 00000000..11111111
 --- a/compiler/rustc_interface/src/passes.rs

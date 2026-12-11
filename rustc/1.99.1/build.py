@@ -394,7 +394,11 @@ stacker = {{ path = "{toml_path(st_dir)}" }}
     env["CARGO_PROFILE_RELEASE_OPT_LEVEL"] = "s"
     env["CARGO_PROFILE_RELEASE_CODEGEN_UNITS"] = "16"
     # Build rustc as a dynamically-linked PIE against libc.so so self-hosted rustc can dlopen() proc-macro .so crates.
-    env["RUSTFLAGS"] = "-C target-feature=-crt-static -C link-arg=-Wl,--gc-sections"
+    env["RUSTFLAGS"] = (
+        "-C target-feature=-crt-static "
+        "-C link-arg=-Wl,--gc-sections "
+        "-C link-arg=-Wl,--no-export-dynamic"
+    )
 
     common.run(
         [
@@ -421,23 +425,37 @@ stacker = {{ path = "{toml_path(st_dir)}" }}
     if not built_bin.is_file():
         raise SystemExit(f"Expected cross-compiled rustc not found: {built_bin}")
 
-    # Collect rustc_private rlibs (`rustc_*` and `thin_vec`) built for `rustc-main` so
+    # Collect rustc_private rlibs (`compiler/*` crates and `thin_vec`) built for `rustc-main` so
     # `clippy` and `rustfmt` resolve `extern crate rustc_*;` cleanly without conflicting
-    # with their own direct Cargo dependencies.
+    # with crates.io crates (such as multiple `rustc_hash` versions).
     rustc_deps_dir = target_dir / TRIPLE / "release/deps"
     rustc_private_dir = work / "rustc-private-libs"
     if rustc_private_dir.exists():
         shutil.rmtree(rustc_private_dir)
     rustc_private_dir.mkdir(parents=True, exist_ok=True)
+    compiler_crates = {
+        p.name.replace("-", "_")
+        for p in (rust_src / "compiler").iterdir()
+        if p.is_dir() and (p / "Cargo.toml").is_file()
+    }
+    compiler_crates.add("thin_vec")
     for rlib in rustc_deps_dir.glob("*.rlib"):
-        if rlib.name.startswith(("librustc_", "libthin_vec-")):
+        crate_name = rlib.name.removeprefix("lib").rsplit("-", 1)[0]
+        if crate_name in compiler_crates:
             os.symlink(rlib, rustc_private_dir / rlib.name)
 
+    rustc_llvm_out_flags = " ".join(
+        f"-L native={p}"
+        for p in sorted((target_dir / TRIPLE / "release/build").glob("rustc_llvm-*/out"))
+        if p.is_dir()
+    )
     tools_target_dir = work / "target-tools-linux-wasm64"
     tools_env = env.copy()
     tools_env["RUSTFLAGS"] = (
         f"-C target-feature=-crt-static -C link-arg=-Wl,--gc-sections "
+        f"-C link-arg=-Wl,--no-export-dynamic "
         f"-L crate={rustc_private_dir} -L dependency={rustc_deps_dir} "
+        f"{rustc_llvm_out_flags} "
         f"-L native={llvm_dev / 'lib'} -L native={tc_prefix / 'sysroot/lib'}"
     )
     common.run(
@@ -1235,10 +1253,15 @@ fn main() {
         ],
         env=env,
     )
+    pie_exports, _ = _parse_wasm_metadata(pie_out)
     pie_secs = _parse_wasm_custom_sections(pie_out)
     if "dylink.0" not in pie_secs or "submilli.target" not in pie_secs:
         raise SystemExit(f"PIE smoke test failed: secs={pie_secs}")
-    print(f"PIE smoke test OK -> {pie_out} ({pie_out.stat().st_size} bytes)", flush=True)
+    if len(pie_exports) >= 64:
+        raise SystemExit(
+            f"PIE smoke test exported too many symbols ({len(pie_exports)}; --no-export-dynamic missing?)"
+        )
+    print(f"PIE smoke test OK -> {pie_out} ({pie_out.stat().st_size} bytes, {len(pie_exports)} exports)", flush=True)
 
     meta = {
         "name": cfg["name"],
