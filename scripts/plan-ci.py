@@ -16,7 +16,7 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 import common  # noqa: E402
 
-TOOL_KINDS = ("postlink", "llvm", "musl", "libcxx", "rustc")
+TOOL_KINDS = ("postlink", "llvm", "musl", "libcxx", "rustc", "zig")
 
 NATIVE_HOST_RUNNERS = {
     "linux-amd64": "ubuntu-latest",
@@ -168,6 +168,10 @@ def main() -> None:
             for tid, cfg in all_tools.items():
                 if cfg["name"] == "rustc" and "linux-wasm64" in cfg.get("hosts", []):
                     stage2_selected.add(tid)
+        if any(all_tools[t]["name"] in ("musl", "libcxx", "llvm", "zig") for t in selected):
+            for tid, cfg in all_tools.items():
+                if cfg["name"] == "zig" and "linux-wasm64" in cfg.get("hosts", []):
+                    stage2_selected.add(tid)
 
     def build_native_matrix(kind: str) -> list[dict[str, str]]:
         rows: list[dict[str, str]] = []
@@ -219,11 +223,13 @@ def main() -> None:
     postlink_matrix = build_native_matrix("postlink")
     llvm_matrix = build_native_matrix("llvm")
     rustc_matrix = build_native_matrix("rustc")
+    zig_matrix = build_native_matrix("zig")
     musl_matrix = build_target_only_matrix("musl")
     libcxx_matrix = build_target_only_matrix("libcxx")
     postlink_wasm64_matrix = build_wasm64_host_matrix("postlink")
     llvm_wasm64_matrix = build_wasm64_host_matrix("llvm")
     rustc_wasm64_matrix = build_wasm64_host_matrix("rustc")
+    zig_wasm64_matrix = build_wasm64_host_matrix("zig")
 
     release_tids = sorted(selected | stage2_selected)
     releases = [
@@ -241,7 +247,8 @@ def main() -> None:
 
     has_any = any((
         postlink_matrix, llvm_matrix, musl_matrix, libcxx_matrix,
-        rustc_matrix, postlink_wasm64_matrix, llvm_wasm64_matrix, rustc_wasm64_matrix,
+        rustc_matrix, zig_matrix,
+        postlink_wasm64_matrix, llvm_wasm64_matrix, rustc_wasm64_matrix, zig_wasm64_matrix,
     ))
 
     outputs = {
@@ -251,9 +258,11 @@ def main() -> None:
         "musl_matrix": json.dumps(musl_matrix),
         "libcxx_matrix": json.dumps(libcxx_matrix),
         "rustc_matrix": json.dumps(rustc_matrix),
+        "zig_matrix": json.dumps(zig_matrix),
         "postlink_wasm64_matrix": json.dumps(postlink_wasm64_matrix),
         "llvm_wasm64_matrix": json.dumps(llvm_wasm64_matrix),
         "rustc_wasm64_matrix": json.dumps(rustc_wasm64_matrix),
+        "zig_wasm64_matrix": json.dumps(zig_wasm64_matrix),
         "releases": json.dumps(releases),
     }
 
@@ -264,9 +273,11 @@ def main() -> None:
         "musl": len(musl_matrix),
         "libcxx": len(libcxx_matrix),
         "rustc": len(rustc_matrix),
+        "zig": len(zig_matrix),
         "postlink_wasm64": len(postlink_wasm64_matrix),
         "llvm_wasm64": len(llvm_wasm64_matrix),
         "rustc_wasm64": len(rustc_wasm64_matrix),
+        "zig_wasm64": len(zig_wasm64_matrix),
     }, indent=2))
 
     gh_out = os.environ.get("GITHUB_OUTPUT")

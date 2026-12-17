@@ -313,6 +313,10 @@ def main() -> None:
             "clang-resource-headers",
             "llvm-libraries",
             "llvm-headers",
+            "clang-libraries",
+            "clang-headers",
+            "lld-libraries",
+            "lld-headers",
         ]
     else:
         # Include host native arch alongside WebAssembly so rustc can compile host proc-macros/build scripts.
@@ -371,6 +375,10 @@ def main() -> None:
             "clang-resource-headers",
             "llvm-libraries",
             "llvm-headers",
+            "clang-libraries",
+            "clang-headers",
+            "lld-libraries",
+            "lld-headers",
         ]
 
     common.run(cmake_args)
@@ -438,7 +446,7 @@ def main() -> None:
     }
     (runtime_prefix / "llvm.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
 
-    # 2. Assemble LLVM dev tarball (`llvm-dev-<tag>-<target_host>.tar.zst`) for rustc
+    # 2. Assemble LLVM/Clang/LLD dev tarball (`llvm-dev-<tag>-<target_host>.tar.zst`) for rustc and zig
     common.run([
         "cmake", "--build", str(llvm_build),
         "-j", str(args.jobs),
@@ -446,6 +454,12 @@ def main() -> None:
         "install-llvm-headers",
         "install-llvm-libraries",
         "install-cmake-exports",
+        "install-clang-headers",
+        "install-clang-libraries",
+        "install-clang-cmake-exports",
+        "install-lld-headers",
+        "install-lld-libraries",
+        "install-lld-cmake-exports",
     ])
     dev_bin = dev_prefix / "bin"
     dev_bin.mkdir(parents=True, exist_ok=True)
@@ -476,6 +490,18 @@ def main() -> None:
                 f"{len(missing_libs)} missing (first 5: {missing_libs[:5]})"
             )
         print(f"Verified llvm-dev: {len(libfiles)} LLVM static libraries present", flush=True)
+    for req_hdr in (
+        dev_prefix / "include/clang/Frontend/ASTUnit.h",
+        dev_prefix / "include/lld/Common/Driver.h",
+    ):
+        if not req_hdr.is_file():
+            raise SystemExit(f"llvm-dev verification failed: missing header {req_hdr}")
+    lib_ext = ".lib" if target_is_windows else ".a"
+    lib_pfx = "" if target_is_windows else "lib"
+    for req_lib in ("clangFrontendTool", "lldWasm", "lldCommon"):
+        lib_path = dev_prefix / "lib" / f"{lib_pfx}{req_lib}{lib_ext}"
+        if not lib_path.is_file():
+            raise SystemExit(f"llvm-dev verification failed: missing library {lib_path}")
     (dev_prefix / "llvm-dev.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
 
     dist = args.dist_dir.resolve()

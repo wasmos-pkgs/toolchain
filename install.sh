@@ -17,6 +17,7 @@ LLVM_TAG="${WASMOS_LLVM_TAG:-llvm-21.1.8-abi2-r0}"
 MUSL_TAG="${WASMOS_MUSL_TAG:-musl-1.2.5-abi2-r0}"
 LIBCXX_TAG="${WASMOS_LIBCXX_TAG:-libcxx-21.1.8-abi2-r0}"
 RUSTC_TAG="${WASMOS_RUSTC_TAG:-rustc-1.99.1-abi2-r0}"
+ZIG_TAG="${WASMOS_ZIG_TAG:-zig-0.16.0-abi2-r0}"
 
 fail() {
     printf 'Error: %s\n' "$*" >&2
@@ -183,6 +184,7 @@ download_and_verify "${LLVM_TAG}-${HOST}.tar.zst"     "$STAGE"
 download_and_verify "${MUSL_TAG}-wasm64.tar.zst"      "$STAGE"
 download_and_verify "${LIBCXX_TAG}-wasm64.tar.zst"    "$STAGE"
 download_and_verify "${RUSTC_TAG}-${HOST}.tar.zst"    "$STAGE/rustc"
+download_and_verify "${ZIG_TAG}-${HOST}.tar.zst"      "$STAGE"
 
 # Place wasmos-postlink beside clang so Clang locates it via GetProgramPath
 cp "$STAGE/bin/wasmos-postlink" "$STAGE/llvm/bin/wasmos-postlink"
@@ -212,6 +214,7 @@ cp "$BUILTINS" "$RES_DIR/lib/wasm64-unknown-linux-musl/libclang_rt.builtins.a"
 "$STAGE/bin/wasmos-postlink" --help >/dev/null
 "$STAGE/llvm/bin/clang" --version >/dev/null
 "$STAGE/rustc/bin/rustc" --version >/dev/null
+"$STAGE/bin/zig" version >/dev/null
 
 # Swap into $PREFIX on the same filesystem so failure never leaves a broken installation
 if [ -e "$PREFIX" ]; then
@@ -242,4 +245,7 @@ WasmOS toolchain ${RELEASE_TAG} installed to: ${PREFIX}
 
 3. Compile Rust for WasmOS (leaves your default rustup toolchain untouched):
      cargo +${RUSTUP_NAME} build --release --target wasm64-submilli-linux-musl
+
+4. Compile Zig (or C/C++ via zig cc/c++) for WasmOS:
+     zig build-exe -target wasm64-submilli-linux-musl hello.zig
 EOF

@@ -1,0 +1,2408 @@
+diff --git a/build.zig b/build.zig
+index 83aacca3..fd5957bd 100644
+--- a/build.zig
++++ b/build.zig
+@@ -848,15 +848,26 @@ fn addCmakeCfgOptionsToExe(
+         const lib_suffix = if (static) target.staticLibSuffix()[1..] else target.dynamicLibSuffix()[1..];
+         switch (target.os.tag) {
+             .linux => {
+-                // First we try to link against the detected libcxx name. If that doesn't work, we fall
+-                // back to -lc++ and cross our fingers.
+-                addCxxKnownPath(b, cfg, exe, b.fmt("lib{s}.{s}", .{ cfg.system_libcxx, lib_suffix }), "", need_cpp_includes) catch |err| switch (err) {
+-                    error.RequiredLibraryNotFound => {
+-                        mod.link_libcpp = true;
+-                    },
+-                    else => |e| return e,
+-                };
+-                mod.linkSystemLibrary("unwind", .{});
++                if (target.cpu.arch == .wasm64) {
++                    if (cfg.system_libcxx.len > 0) {
++                        addCxxKnownPath(b, cfg, exe, b.fmt("lib{s}.{s}", .{ cfg.system_libcxx, lib_suffix }), "", need_cpp_includes) catch |err| switch (err) {
++                            error.RequiredLibraryNotFound => {
++                                mod.link_libcpp = true;
++                            },
++                            else => |e| return e,
++                        };
++                    }
++                } else {
++                    // First we try to link against the detected libcxx name. If that doesn't work, we fall
++                    // back to -lc++ and cross our fingers.
++                    addCxxKnownPath(b, cfg, exe, b.fmt("lib{s}.{s}", .{ cfg.system_libcxx, lib_suffix }), "", need_cpp_includes) catch |err| switch (err) {
++                        error.RequiredLibraryNotFound => {
++                            mod.link_libcpp = true;
++                        },
++                        else => |e| return e,
++                    };
++                    mod.linkSystemLibrary("unwind", .{});
++                }
+             },
+             .driverkit, .ios, .maccatalyst, .macos, .tvos, .visionos, .watchos => {
+                 mod.link_libcpp = true;
+diff --git a/lib/c/malloc.zig b/lib/c/malloc.zig
+index 083825e4..89fc71f8 100644
+--- a/lib/c/malloc.zig
++++ b/lib/c/malloc.zig
+@@ -41,10 +41,12 @@ comptime {
+ 
+ const no_context: *anyopaque = undefined;
+ const no_ra: usize = undefined;
+-const vtable = switch (builtin.cpu.arch) {
+-    .wasm32, .wasm64 => std.heap.WasmAllocator.vtable,
+-    else => if (builtin.single_threaded) std.heap.BrkAllocator.vtable else std.heap.SmpAllocator.vtable,
+-};
++const vtable = if (builtin.cpu.arch.isWasm() and builtin.os.tag != .linux)
++    std.heap.WasmAllocator.vtable
++else if (builtin.single_threaded)
++    std.heap.BrkAllocator.vtable
++else
++    std.heap.SmpAllocator.vtable;
+ 
+ /// Needed because libc memory allocators don't provide old alignment and size
+ /// which are required by Zig memory allocators.
+diff --git a/lib/std/Io/Threaded.zig b/lib/std/Io/Threaded.zig
+index f004a56c..6be23357 100644
+--- a/lib/std/Io/Threaded.zig
++++ b/lib/std/Io/Threaded.zig
+@@ -952,7 +952,7 @@ const Thread = struct {
+                     .clock = .boot,
+                 } } else .none,
+             );
+-        } else if (builtin.cpu.arch.isWasm()) {
++        } else if (builtin.cpu.arch.isWasm() and native_os != .linux) {
+             comptime assert(builtin.cpu.has(.wasm, .atomics));
+             // TODO implement cancelation for WASM futex waits by signaling the futex
+             if (!uncancelable) try Thread.checkCancel();
+@@ -1110,7 +1110,7 @@ const Thread = struct {
+ 
+         if (use_parking_futex) {
+             return parking_futex.wake(ptr, max_waiters);
+-        } else if (builtin.cpu.arch.isWasm()) {
++        } else if (builtin.cpu.arch.isWasm() and native_os != .linux) {
+             comptime assert(builtin.cpu.has(.wasm, .atomics));
+             const woken_count = asm volatile (
+                 \\local.get %[ptr]
+@@ -14851,9 +14851,212 @@ fn processSpawnPath(userdata: ?*anyopaque, dir: Dir, options: process.SpawnOptio
+ const processSpawn = switch (native_os) {
+     .wasi, .emscripten, .ios, .tvos, .visionos, .watchos => processSpawnUnsupported,
+     .windows => processSpawnWindows,
++    .linux => if (builtin.cpu.arch == .wasm64) processSpawnWasm64Linux else processSpawnPosix,
+     else => processSpawnPosix,
+ };
+ 
++fn wasm64SpawnErrnoToError(err: posix.E) process.SpawnError {
++    return switch (err) {
++        .AGAIN, .NOMEM, .@"2BIG" => error.SystemResources,
++        .MFILE => error.ProcessFdQuotaExceeded,
++        .NFILE => error.SystemFdQuotaExceeded,
++        .NAMETOOLONG => error.NameTooLong,
++        .ACCES => error.AccessDenied,
++        .PERM => error.PermissionDenied,
++        .INVAL, .NOEXEC, .LIBBAD => error.InvalidExe,
++        .IO, .LOOP => error.FileSystem,
++        .ISDIR => error.IsDir,
++        .NOENT => error.FileNotFound,
++        .NOTDIR => error.NotDir,
++        .TXTBSY => error.FileBusy,
++        .NOSYS => error.OperationUnsupported,
++        else => posix.unexpectedErrno(err),
++    };
++}
++
++fn processSpawnWasm64Linux(userdata: ?*anyopaque, options: process.SpawnOptions) process.SpawnError!process.Child {
++    if (options.uid != null or options.gid != null or options.start_suspended) {
++        return error.OperationUnsupported;
++    }
++
++    const t: *Threaded = @ptrCast(@alignCast(userdata));
++    const wasm64 = std.os.linux.wasm64;
++    const pipe_flags: posix.O = .{ .CLOEXEC = true };
++
++    const stdin_pipe = if (options.stdin == .pipe) try pipe2(pipe_flags) else undefined;
++    errdefer if (options.stdin == .pipe) destroyPipe(stdin_pipe);
++
++    const stdout_pipe = if (options.stdout == .pipe) try pipe2(pipe_flags) else undefined;
++    errdefer if (options.stdout == .pipe) destroyPipe(stdout_pipe);
++
++    const stderr_pipe = if (options.stderr == .pipe) try pipe2(pipe_flags) else undefined;
++    errdefer if (options.stderr == .pipe) destroyPipe(stderr_pipe);
++
++    const any_ignore = (options.stdin == .ignore or options.stdout == .ignore or options.stderr == .ignore);
++    const dev_null_fd = if (any_ignore) try getDevNullFd(t) else undefined;
++
++    const prog_pipe: [2]posix.fd_t = if (options.progress_node.index != .none) pipe: {
++        const pipe = try pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
++        _ = posix.system.fcntl(pipe[0], posix.F.SETPIPE_SZ, @as(u32, std.Progress.max_packet_len * 2));
++        break :pipe pipe;
++    } else .{ -1, -1 };
++    errdefer destroyPipe(prog_pipe);
++
++    var arena_allocator = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena_allocator.deinit();
++    const arena = arena_allocator.allocator();
++
++    const argv_buf = try arena.allocSentinel(?[*:0]const u8, options.argv.len, null);
++    for (options.argv, 0..) |arg, i| argv_buf[i] = (try arena.dupeZ(u8, arg)).ptr;
++
++    const prog_fileno = 3;
++    comptime assert(@max(posix.STDIN_FILENO, posix.STDOUT_FILENO, posix.STDERR_FILENO) + 1 == prog_fileno);
++
++    const env_block = env_block: {
++        const prog_fd: i32 = if (prog_pipe[1] == -1) -1 else prog_fileno;
++        if (options.environ_map) |environ_map| break :env_block try environ_map.createPosixBlock(arena, .{
++            .zig_progress_fd = prog_fd,
++        });
++        break :env_block try t.environ.process_environ.createPosixBlock(arena, .{
++            .zig_progress_fd = prog_fd,
++        });
++    };
++
++    var actions_buf: [8]wasm64.SpawnAction = undefined;
++    var actions_len: usize = 0;
++
++    const stdio_cfgs = .{
++        .{ options.stdin, if (options.stdin == .pipe) stdin_pipe[0] else -1, posix.STDIN_FILENO },
++        .{ options.stdout, if (options.stdout == .pipe) stdout_pipe[1] else -1, posix.STDOUT_FILENO },
++        .{ options.stderr, if (options.stderr == .pipe) stderr_pipe[1] else -1, posix.STDERR_FILENO },
++    };
++    inline for (stdio_cfgs) |cfg| {
++        const stdio = cfg[0];
++        const pipe_fd = cfg[1];
++        const std_fileno = cfg[2];
++        switch (stdio) {
++            .pipe => {
++                actions_buf[actions_len] = .{ .op = wasm64.SPAWN_OP.DUP2, .fd = pipe_fd, .newfd = std_fileno };
++                actions_len += 1;
++            },
++            .close => {
++                actions_buf[actions_len] = .{ .op = wasm64.SPAWN_OP.CLOSE, .fd = std_fileno };
++                actions_len += 1;
++            },
++            .inherit => {},
++            .ignore => {
++                actions_buf[actions_len] = .{ .op = wasm64.SPAWN_OP.DUP2, .fd = dev_null_fd, .newfd = std_fileno };
++                actions_len += 1;
++            },
++            .file => |file| {
++                actions_buf[actions_len] = .{ .op = wasm64.SPAWN_OP.DUP2, .fd = file.handle, .newfd = std_fileno };
++                actions_len += 1;
++            },
++        }
++    }
++
++    switch (options.cwd) {
++        .inherit => {},
++        .dir => |cwd| {
++            actions_buf[actions_len] = .{ .op = wasm64.SPAWN_OP.FCHDIR, .fd = cwd.handle };
++            actions_len += 1;
++        },
++        .path => |cwd| {
++            const cwd_z = try arena.dupeZ(u8, cwd);
++            actions_buf[actions_len] = .{ .op = wasm64.SPAWN_OP.CHDIR, .path = @intFromPtr(cwd_z.ptr) };
++            actions_len += 1;
++        },
++    }
++
++    if (prog_pipe[1] != -1) {
++        actions_buf[actions_len] = .{ .op = wasm64.SPAWN_OP.DUP2, .fd = prog_pipe[1], .newfd = prog_fileno };
++        actions_len += 1;
++    }
++
++    var spawn_args: wasm64.SpawnArgs = .{
++        .actions = if (actions_len > 0) @intFromPtr(&actions_buf[0]) else 0,
++        .actions_len = actions_len,
++    };
++    if (options.pgid) |pgid| {
++        spawn_args.flags |= wasm64.POSIX_SPAWN.SETPGROUP;
++        spawn_args.pgroup = pgid;
++    }
++
++    t.scanEnviron();
++    const PATH = t.environ.string.PATH orelse default_PATH;
++
++    const file = argv_buf.ptr[0].?;
++    const file_slice = std.mem.sliceTo(file, 0);
++    const pid: posix.pid_t = blk: {
++        if (std.mem.findScalar(u8, file_slice, '/') != null) {
++            const rc = wasm64.spawn(file, argv_buf.ptr, env_block.slice.ptr, &spawn_args);
++            const err = posix.errno(rc);
++            if (err == .SUCCESS) break :blk @intCast(rc);
++            return wasm64SpawnErrnoToError(err);
++        }
++
++        var path_buf: [posix.PATH_MAX]u8 = undefined;
++        var it = std.mem.tokenizeScalar(u8, PATH, ':');
++        var seen_eacces = false;
++        var last_err: process.SpawnError = error.FileNotFound;
++
++        const prev_arg0 = argv_buf.ptr[0];
++        defer switch (options.expand_arg0) {
++            .expand => argv_buf.ptr[0] = prev_arg0,
++            .no_expand => {},
++        };
++
++        while (it.next()) |search_path| {
++            const path_len = search_path.len + file_slice.len + 1;
++            if (path_buf.len < path_len + 1) return error.NameTooLong;
++            @memcpy(path_buf[0..search_path.len], search_path);
++            path_buf[search_path.len] = '/';
++            @memcpy(path_buf[search_path.len + 1 ..][0..file_slice.len], file_slice);
++            path_buf[path_len] = 0;
++            const full_path = path_buf[0..path_len :0].ptr;
++            switch (options.expand_arg0) {
++                .expand => argv_buf.ptr[0] = full_path,
++                .no_expand => {},
++            }
++            const rc = wasm64.spawn(full_path, argv_buf.ptr, env_block.slice.ptr, &spawn_args);
++            const err = posix.errno(rc);
++            if (err == .SUCCESS) break :blk @intCast(rc);
++            switch (err) {
++                .ACCES => seen_eacces = true,
++                .NOENT, .NOTDIR => {},
++                else => return wasm64SpawnErrnoToError(err),
++            }
++            last_err = wasm64SpawnErrnoToError(err);
++        }
++        if (seen_eacces) return error.AccessDenied;
++        return last_err;
++    };
++
++    if (options.stdin == .pipe) closeFd(stdin_pipe[0]);
++    if (options.stdout == .pipe) closeFd(stdout_pipe[1]);
++    if (options.stderr == .pipe) closeFd(stderr_pipe[1]);
++    if (prog_pipe[1] != -1) closeFd(prog_pipe[1]);
++    options.progress_node.setIpcFile(t, .{ .handle = prog_pipe[0], .flags = .{ .nonblocking = true } });
++
++    return .{
++        .id = pid,
++        .thread_handle = {},
++        .stdin = switch (options.stdin) {
++            .pipe => .{ .handle = stdin_pipe[1], .flags = .{ .nonblocking = false } },
++            else => null,
++        },
++        .stdout = switch (options.stdout) {
++            .pipe => .{ .handle = stdout_pipe[0], .flags = .{ .nonblocking = false } },
++            else => null,
++        },
++        .stderr = switch (options.stderr) {
++            .pipe => .{ .handle = stderr_pipe[0], .flags = .{ .nonblocking = false } },
++            else => null,
++        },
++        .request_resource_usage_statistics = options.request_resource_usage_statistics,
++    };
++}
++
+ fn processSpawnUnsupported(userdata: ?*anyopaque, options: process.SpawnOptions) process.SpawnError!process.Child {
+     _ = userdata;
+     _ = options;
+diff --git a/lib/std/Target.zig b/lib/std/Target.zig
+index 03ca4a77..94be54f2 100644
+--- a/lib/std/Target.zig
++++ b/lib/std/Target.zig
+@@ -103,7 +103,7 @@ pub const Os = struct {
+                 .uefi => ".efi",
+                 .plan9 => arch.plan9Ext(),
+                 else => switch (arch) {
+-                    .wasm32, .wasm64 => ".wasm",
++                    .wasm32, .wasm64 => if (tag == .linux) "" else ".wasm",
+                     else => "",
+                 },
+             };
+@@ -2058,7 +2058,8 @@ pub const Cpu = struct {
+                     else => generic(arch),
+                 },
+                 .xcore => &xcore.cpu.xs1b_generic,
+-                .wasm32, .wasm64 => &wasm.cpu.lime1,
++                .wasm32 => &wasm.cpu.lime1,
++                .wasm64 => if (os.tag == .linux) &wasm.cpu.submilli else &wasm.cpu.lime1,
+ 
+                 else => generic(arch),
+             };
+diff --git a/lib/std/Target/Query.zig b/lib/std/Target/Query.zig
+index 2f00f542..c6f2b5a5 100644
+--- a/lib/std/Target/Query.zig
++++ b/lib/std/Target/Query.zig
+@@ -229,7 +229,11 @@ pub fn parse(args: ParseOptions) !Query {
+     const arch = result.cpu_arch orelse builtin.cpu.arch;
+     diags.arch = arch;
+ 
+-    if (it.next()) |os_text| {
++    if (it.next()) |first_os_text| {
++        const os_text = if (arch == .wasm64 and (mem.eql(u8, first_os_text, "submilli") or mem.eql(u8, first_os_text, "unknown")))
++            it.next() orelse return error.MissingOperatingSystem
++        else
++            first_os_text;
+         try parseOs(&result, diags, os_text);
+     } else if (!arch_is_native) {
+         return error.MissingOperatingSystem;
+diff --git a/lib/std/Target/wasm.zig b/lib/std/Target/wasm.zig
+index 3862a91e..fed67b6c 100644
+--- a/lib/std/Target/wasm.zig
++++ b/lib/std/Target/wasm.zig
+@@ -189,4 +189,21 @@ pub const cpu = struct {
+         .llvm_name = "mvp",
+         .features = featureSet(&[_]Feature{}),
+     };
++    pub const submilli: CpuModel = .{
++        .name = "submilli",
++        .llvm_name = "generic",
++        .features = featureSet(&[_]Feature{
++            .atomics,
++            .bulk_memory,
++            .exception_handling,
++            .extended_const,
++            .multivalue,
++            .mutable_globals,
++            .nontrapping_fptoint,
++            .reference_types,
++            .sign_ext,
++            .simd128,
++            .tail_call,
++        }),
++    };
+ };
+diff --git a/lib/std/Thread.zig b/lib/std/Thread.zig
+index 6e9f7fb5..c7b6b53e 100644
+--- a/lib/std/Thread.zig
++++ b/lib/std/Thread.zig
+@@ -1408,6 +1408,7 @@ const LinuxThreadImpl = struct {
+                     : [ptr] "{r4}" (@intFromPtr(self.mapped.ptr)),
+                       [len] "{r5}" (self.mapped.len),
+                     : .{ .memory = true }),
++                .wasm64 => linux.wasm64.unmapself(@intFromPtr(self.mapped.ptr), self.mapped.len),
+                 else => |cpu_arch| @compileError("Unsupported linux arch: " ++ @tagName(cpu_arch)),
+             }
+             unreachable;
+diff --git a/lib/std/debug.zig b/lib/std/debug.zig
+index 3dac7229..b1551bbf 100644
+--- a/lib/std/debug.zig
++++ b/lib/std/debug.zig
+@@ -1460,7 +1460,7 @@ pub fn getDebugInfoAllocator() Allocator {
+ }
+ 
+ /// Whether or not the current target can print useful debug information when a segfault occurs.
+-pub const have_segfault_handling_support = switch (native_os) {
++pub const have_segfault_handling_support = !native_arch.isWasm() and switch (native_os) {
+     .haiku,
+     .linux,
+     .serenity,
+diff --git a/lib/std/heap.zig b/lib/std/heap.zig
+index 9bf1aeff..163c32bf 100644
+--- a/lib/std/heap.zig
++++ b/lib/std/heap.zig
+@@ -342,7 +342,7 @@ pub const page_allocator: Allocator = if (@hasDecl(root, "os") and
+     @hasDecl(root.os, "heap") and
+     @hasDecl(root.os.heap, "page_allocator"))
+     root.os.heap.page_allocator
+-else if (builtin.target.cpu.arch.isWasm()) .{
++else if (builtin.target.cpu.arch.isWasm() and builtin.target.os.tag != .linux) .{
+     .ptr = undefined,
+     .vtable = &WasmAllocator.vtable,
+ } else .{
+@@ -495,7 +495,7 @@ test PageAllocator {
+     const allocator = page_allocator;
+     try testAllocator(allocator);
+     try testAllocatorAligned(allocator);
+-    if (!builtin.target.cpu.arch.isWasm()) {
++    if (!builtin.target.cpu.arch.isWasm() or builtin.target.os.tag == .linux) {
+         try testAllocatorLargeAlignment(allocator);
+         try testAllocatorAlignedShrink(allocator);
+     }
+@@ -832,6 +832,7 @@ const page_size_min_default: ?usize = switch (builtin.os.tag) {
+         .sh, .sheb => 4 << 10,
+         .sparc => 4 << 10,
+         .sparc64 => 8 << 10,
++        .wasm64 => 64 << 10,
+         .x86, .x86_64 => 4 << 10,
+         .xtensa, .xtensaeb => 4 << 10,
+         else => null,
+@@ -995,6 +996,7 @@ const page_size_max_default: ?usize = switch (builtin.os.tag) {
+         .sh, .sheb => 64 << 10,
+         .sparc => 4 << 10,
+         .sparc64 => 8 << 10,
++        .wasm64 => 64 << 10,
+         .x86, .x86_64 => 4 << 10,
+         .xtensa, .xtensaeb => 4 << 10,
+         else => null,
+diff --git a/lib/std/heap/BrkAllocator.zig b/lib/std/heap/BrkAllocator.zig
+index 1f0c8863..c304c2bf 100644
+--- a/lib/std/heap/BrkAllocator.zig
++++ b/lib/std/heap/BrkAllocator.zig
+@@ -165,7 +165,7 @@ fn allocBigPages(n: usize) usize {
+         return top_free_ptr;
+     }
+ 
+-    if (builtin.cpu.arch.isWasm()) {
++    if (builtin.cpu.arch.isWasm() and builtin.os.tag != .linux) {
+         comptime assert(std.heap.page_size_max == std.heap.page_size_min);
+         const page_size = std.heap.page_size_max;
+         const pages_per_bigpage = bigpage_size / page_size;
+diff --git a/lib/std/heap/debug_allocator.zig b/lib/std/heap/debug_allocator.zig
+index 30d0bcee..c2799abd 100644
+--- a/lib/std/heap/debug_allocator.zig
++++ b/lib/std/heap/debug_allocator.zig
+@@ -1196,7 +1196,7 @@ test "shrink" {
+ }
+ 
+ test "large object - grow" {
+-    if (builtin.target.cpu.arch.isWasm()) {
++    if (builtin.target.cpu.arch.isWasm() and builtin.target.os.tag != .linux) {
+         // Not expected to pass on targets that do not have memory mapping.
+         return error.SkipZigTest;
+     }
+@@ -1369,7 +1369,7 @@ test "realloc large object to larger alignment" {
+ }
+ 
+ test "large object rejects shrinking to small" {
+-    if (builtin.target.cpu.arch.isWasm()) {
++    if (builtin.target.cpu.arch.isWasm() and builtin.target.os.tag != .linux) {
+         // Not expected to pass on targets that do not have memory mapping.
+         return error.SkipZigTest;
+     }
+diff --git a/lib/std/os/linux.zig b/lib/std/os/linux.zig
+index 424f80bb..0da62371 100644
+--- a/lib/std/os/linux.zig
++++ b/lib/std/os/linux.zig
+@@ -48,6 +48,7 @@ const arch_bits = switch (native_arch) {
+     .riscv64 => @import("linux/riscv64.zig"),
+     .s390x => @import("linux/s390x.zig"),
+     .sparc64 => @import("linux/sparc64.zig"),
++    .wasm64 => @import("linux/wasm64.zig"),
+     .x86 => @import("linux/x86.zig"),
+     .x86_64 => switch (builtin.abi) {
+         .gnux32, .muslx32 => @import("linux/x32.zig"),
+@@ -71,6 +72,7 @@ pub const restore_rt = syscall_bits.restore_rt;
+ pub const socketcall = syscall_bits.socketcall;
+ pub const syscall_pipe = syscall_bits.syscall_pipe;
+ pub const syscall_fork = syscall_bits.syscall_fork;
++pub const wasm64 = @import("linux/wasm64.zig");
+ 
+ pub fn clone(
+     func: *const fn (arg: usize) callconv(.c) u8,
+@@ -81,6 +83,9 @@ pub fn clone(
+     tp: usize, // aka tls
+     ctid: ?*i32,
+ ) usize {
++    if (native_arch == .wasm64) {
++        return wasm64.clone(func, stack, flags, arg, ptid, tp, ctid);
++    }
+     // Can't directly call a naked function; cast to C calling convention first.
+     return @as(*const fn (
+         *const fn (arg: usize) callconv(.c) u8,
+@@ -115,7 +120,7 @@ pub const SECCOMP = @import("linux/seccomp.zig");
+ pub const syscalls = @import("linux/syscalls.zig");
+ pub const SYS = switch (native_arch) {
+     .arc, .arceb => syscalls.Arc,
+-    .aarch64, .aarch64_be => syscalls.Arm64,
++    .aarch64, .aarch64_be, .wasm64 => syscalls.Arm64,
+     .arm, .armeb, .thumb, .thumbeb => syscalls.Arm,
+     .csky => syscalls.CSky,
+     .hexagon => syscalls.Hexagon,
+@@ -174,7 +179,7 @@ pub const MAP = switch (native_arch) {
+         UNINITIALIZED: bool = false,
+         _: u5 = 0,
+     },
+-    .aarch64, .aarch64_be, .arm, .armeb, .thumb, .thumbeb => packed struct(u32) {
++    .aarch64, .aarch64_be, .arm, .armeb, .thumb, .thumbeb, .wasm64 => packed struct(u32) {
+         TYPE: MAP_TYPE,
+         FIXED: bool = false,
+         ANONYMOUS: bool = false,
+@@ -354,7 +359,7 @@ pub const O = switch (native_arch) {
+         TMPFILE: bool = false,
+         _23: u9 = 0,
+     },
+-    .aarch64, .aarch64_be, .arm, .armeb, .thumb, .thumbeb => packed struct(u32) {
++    .aarch64, .aarch64_be, .arm, .armeb, .thumb, .thumbeb, .wasm64 => packed struct(u32) {
+         ACCMODE: ACCMODE = .RDONLY,
+         _2: u4 = 0,
+         CREAT: bool = false,
+@@ -654,7 +659,7 @@ pub fn execveat(dirfd: fd_t, path: [*:0]const u8, argv: [*:null]const ?[*:0]cons
+ }
+ 
+ pub fn fork() usize {
+-    if (comptime native_arch.isSPARC()) {
++    if (comptime native_arch.isSPARC() or native_arch == .wasm64) {
+         return syscall_fork();
+     } else if (@hasField(SYS, "fork")) {
+         return syscall0(.fork);
+@@ -6341,6 +6346,7 @@ pub const MINSIGSTKSZ = switch (native_arch) {
+     .s390x,
+     .thumb,
+     .thumbeb,
++    .wasm64,
+     .x86,
+     .x86_64,
+     .xtensa,
+@@ -6379,6 +6385,7 @@ pub const SIGSTKSZ = switch (native_arch) {
+     .s390x,
+     .thumb,
+     .thumbeb,
++    .wasm64,
+     .x86,
+     .x86_64,
+     .xtensa,
+@@ -9995,7 +10002,7 @@ pub const AUDIT = struct {
+         pub const current: AUDIT.ARCH = switch (native_arch) {
+             .arm, .thumb => .ARM,
+             .armeb, .thumbeb => .ARMEB,
+-            .aarch64 => .AARCH64,
++            .aarch64, .wasm64 => .AARCH64,
+             .arc => .ARCV2,
+             .arceb => .ARCV2BE,
+             .csky => .CSKY,
+diff --git a/lib/std/os/linux/tls.zig b/lib/std/os/linux/tls.zig
+index 3d180f05..2d53bbda 100644
+--- a/lib/std/os/linux/tls.zig
++++ b/lib/std/os/linux/tls.zig
+@@ -78,6 +78,7 @@ const current_variant: Variant = switch (native_arch) {
+     .sheb,
+     .thumb,
+     .thumbeb,
++    .wasm64,
+     => .I_original,
+     .loongarch32,
+     .loongarch64,
+@@ -364,6 +365,9 @@ pub fn setThreadPointer(addr: usize) void {
+                 : [addr] "r" (addr),
+             );
+         },
++        .wasm64 => {
++            linux.wasm64.__wasm_init_tls(@ptrFromInt(addr));
++        },
+         else => @compileError("Unsupported architecture"),
+     }
+ }
+@@ -508,6 +512,10 @@ pub fn prepareArea(area: []u8) usize {
+     // Clear the area we're going to use, just to be safe.
+     @memset(area, 0);
+ 
++    if (native_arch == .wasm64) {
++        return @intFromPtr(area.ptr);
++    }
++
+     // Prepare the ABI TCB.
+     const abi_tcb = alignPtrCast(AbiTcb, area.ptr + area_desc.abi_tcb.offset);
+     switch (current_variant) {
+@@ -543,6 +551,21 @@ pub fn initStatic(phdrs: []elf.Phdr) void {
+     @setRuntimeSafety(false);
+     @disableInstrumentation();
+ 
++    if (native_arch == .wasm64) {
++        // __wasm_init_memory has already initialized main thread's __tls_base.
++        const wasm_sz = linux.wasm64.getTlsSize();
++        const wasm_al = @max(linux.wasm64.getTlsAlign(), 16);
++        area_desc = .{
++            .size = wasm_sz,
++            .alignment = wasm_al,
++            .dtv = .{ .offset = 0 },
++            .abi_tcb = .{ .offset = 0 },
++            .block = .{ .init = &.{}, .offset = 0, .size = wasm_sz },
++            .gdt_entry_number = 0,
++        };
++        return;
++    }
++
+     computeAreaDesc(phdrs);
+ 
+     const area = blk: {
+diff --git a/lib/std/os/linux/wasm64.zig b/lib/std/os/linux/wasm64.zig
+new file mode 100644
+index 00000000..4cd109f5
+--- /dev/null
++++ b/lib/std/os/linux/wasm64.zig
+@@ -0,0 +1,1014 @@
++//! Linux ABI v2.2 syscall and runtime glue for `wasm64-submilli-linux-musl`.
++//!
++//! Typed `linux.SYS_*` imports and syscall numbers are derived from the Linux
++//! `asm-generic` (aarch64) ABI table used by `wasmos-abi`.
++
++const builtin = @import("builtin");
++const std = @import("../../std.zig");
++const linux = std.os.linux;
++const SYS = linux.SYS;
++
++comptime {
++    if (builtin.cpu.arch == .wasm64 and builtin.os.tag == .linux) {
++        asm (
++            \\.globaltype __kernel_block, i64
++            \\.import_module __kernel_block, submilli
++            \\.import_name __kernel_block, __kernel_block
++            \\.globaltype __stack_pointer, i64
++        );
++    }
++}
++
++/// Per-thread kernel block offsets (`docs/abi.md` section 6).
++pub const KB_STATE: usize = 0;
++pub const KB_SIGNAL_PENDING: usize = 4;
++pub const KB_SIG_DEPTH: usize = 40;
++
++/// Restart return code (`docs/abi.md` section 5.5). Never reaches callers.
++pub const SUBMILLI_RESTART: i64 = -512;
++
++/// Synthetic imports (`docs/abi.md` section 5.3).
++pub extern "linux" fn SYS_fork() callconv(.c) i64;
++pub extern "linux" fn SYS_spawn(path: i64, argv: i64, envp: i64, args: i64) callconv(.c) i64;
++pub extern "linux" fn SYS_thread_clone(flags: i64, stack: i64, ptid: i64, boot: i64, ctid: i64) callconv(.c) i64;
++pub extern "linux" fn SYS_sigdeliver(sp: i64) callconv(.c) i64;
++pub extern "linux" fn SYS_sigfault(signo: i32, code: i32, addr: i64) callconv(.c) i64;
++pub extern "linux" fn SYS_dlopen(path: i64, flags: i32, a2: i64, a3: i64, a4: i64, a5: i64) callconv(.c) i64;
++pub extern "linux" fn SYS_dlsym(handle: i64, sym: i64, a2: i64, a3: i64, a4: i64) callconv(.c) i64;
++pub extern "linux" fn SYS_dlclose(handle: i64) callconv(.c) i64;
++pub extern "linux" fn SYS_dladdr(addr: i64, info: i64) callconv(.c) i64;
++pub extern "linux" fn SYS_backtrace(buf: i64, max: i32, skip: i32) callconv(.c) i64;
++pub extern "linux" fn SYS_backtrace_symbolize(addr: i64, buf: i64, len: i64) callconv(.c) i64;
++pub extern "linux" fn SYS__syscall(nr: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++
++/// Linker-synthesized TLS initialization function.
++pub extern fn __wasm_init_tls(memory: [*]u8) callconv(.c) void;
++
++/// Linker-synthesized constructor runner.
++pub extern fn __wasm_call_ctors() callconv(.c) void;
++
++pub inline fn getKernelBlock() [*]u8 {
++    return asm volatile (
++        \\global.get __kernel_block
++        \\local.set %[ret]
++        : [ret] "=r" (-> [*]u8),
++    );
++}
++
++inline fn kbU32(comptime off: usize) *volatile u32 {
++    return @ptrCast(@alignCast(getKernelBlock() + off));
++}
++
++pub inline fn getStackPointer() usize {
++    return asm volatile (
++        \\global.get __stack_pointer
++        \\local.set %[ret]
++        : [ret] "=r" (-> usize),
++    );
++}
++
++pub inline fn setStackPointer(sp: usize) void {
++    asm volatile (
++        \\local.get %[sp]
++        \\global.set __stack_pointer
++        :
++        : [sp] "r" (sp),
++    );
++}
++
++pub inline fn getTlsSize() usize {
++    return asm volatile (
++        \\.globaltype __tls_size, i64, immutable
++        \\global.get __tls_size
++        \\local.set %[ret]
++        : [ret] "=r" (-> usize),
++    );
++}
++
++pub inline fn getTlsAlign() usize {
++    const al = asm (
++        \\.globaltype __tls_align, i64, immutable
++        \\global.get __tls_align
++        \\local.set %[ret]
++        : [ret] "=r" (-> usize),
++    );
++    return if (al != 0) al else 16;
++}
++
++/// Signal machine context (`docs/abi.md` section 10.5).
++pub const mcontext_t = extern struct {
++    sp: u64,
++    pc: u64,
++    fault_address: u64,
++    __reserved: [5]u64,
++};
++
++/// Signal user context (`docs/abi.md` section 10.5).
++/// Note: `uc_sigmask` uses the 128-byte libc sigset_t layout expected by the kernel.
++pub const ucontext_t = extern struct {
++    uc_flags: u64,
++    uc_link: ?*ucontext_t,
++    uc_stack: linux.stack_t,
++    uc_sigmask: [16]u64,
++    uc_mcontext: mcontext_t,
++};
++
++/// Signal delivery frame written by the kernel (`docs/abi.md` section 10.5).
++pub const SigFrame = extern struct {
++    handler: u64,
++    flags: u32,
++    signo: i32,
++    __reserved: [2]u64,
++    info: linux.siginfo_t,
++    uc: ucontext_t,
++};
++
++comptime {
++    if (builtin.cpu.arch == .wasm64 and builtin.os.tag == .linux) {
++        std.debug.assert(@sizeOf(linux.siginfo_t) == 128);
++        std.debug.assert(@sizeOf(ucontext_t) == 232);
++        std.debug.assert(@offsetOf(SigFrame, "info") == 32);
++        std.debug.assert(@offsetOf(SigFrame, "uc") == 160);
++        std.debug.assert(@offsetOf(ucontext_t, "uc_sigmask") == 40);
++        std.debug.assert(@offsetOf(ucontext_t, "uc_mcontext") == 168);
++    }
++}
++
++extern fn __submilli_signal_poll() callconv(.c) void;
++
++/// Signal delivery loop (`docs/abi.md` section 10).
++/// Exported as `__submilli_signal_poll` by `std.start` when `!builtin.link_libc`.
++/// Must never be inlined so `wasmos-postlink` excludes it from fork reachability.
++pub noinline fn signalPollImpl() callconv(.c) void {
++    while (true) {
++        const sp = getStackPointer();
++        const frame_addr = SYS_sigdeliver(@bitCast(sp));
++        if (frame_addr == 0) return;
++
++        const frame: *SigFrame = @ptrFromInt(@as(usize, @bitCast(frame_addr)));
++        const depth = kbU32(KB_SIG_DEPTH);
++        setStackPointer(@intFromPtr(frame));
++        depth.* = depth.* + 1;
++
++        if ((frame.flags & linux.SA.SIGINFO) != 0) {
++            const handler: *const fn (linux.SIG, *const linux.siginfo_t, ?*anyopaque) callconv(.c) void =
++                @ptrFromInt(@as(usize, @intCast(frame.handler)));
++            handler(@enumFromInt(frame.signo), &frame.info, &frame.uc);
++        } else {
++            const handler: *const fn (linux.SIG) callconv(.c) void =
++                @ptrFromInt(@as(usize, @intCast(frame.handler)));
++            handler(@enumFromInt(frame.signo));
++        }
++
++        depth.* = depth.* - 1;
++        setStackPointer(sp);
++
++        _ = sys.SYS_rt_sigreturn(@bitCast(@intFromPtr(frame)));
++    }
++}
++
++/// Runs pending signal handlers and reports whether the syscall must be restarted.
++pub noinline fn syscallAgain(r: i64) bool {
++    if (kbU32(KB_SIGNAL_PENDING).* != 0) {
++        if (builtin.link_libc) {
++            __submilli_signal_poll();
++        } else {
++            signalPollImpl();
++        }
++    }
++    return r == SUBMILLI_RESTART;
++}
++
++/// Spawn arguments for `SYS_spawn` (`docs/abi.md` section 9).
++pub const SpawnArgs = extern struct {
++    size: u64 = @sizeOf(SpawnArgs),
++    flags: u64 = 0,
++    actions: u64 = 0,
++    actions_len: u64 = 0,
++    sigmask: u64 = 0,
++    sigdefault: u64 = 0,
++    pgroup: i32 = 0,
++    reserved: u32 = 0,
++};
++
++pub const SpawnAction = extern struct {
++    op: u32,
++    fd: i32 = 0,
++    newfd: i32 = 0,
++    oflag: i32 = 0,
++    mode: u32 = 0,
++    reserved: u32 = 0,
++    path: u64 = 0,
++};
++
++pub const SPAWN_OP = struct {
++    pub const CLOSE: u32 = 1;
++    pub const DUP2: u32 = 2;
++    pub const OPEN: u32 = 3;
++    pub const CHDIR: u32 = 4;
++    pub const FCHDIR: u32 = 5;
++};
++
++pub const POSIX_SPAWN = struct {
++    pub const RESETIDS: u64 = 1;
++    pub const SETPGROUP: u64 = 2;
++    pub const SETSIGDEF: u64 = 4;
++    pub const SETSIGMASK: u64 = 8;
++    pub const USEVFORK: u64 = 64;
++    pub const SETSID: u64 = 128;
++};
++
++comptime {
++    std.debug.assert(@sizeOf(SpawnArgs) == 56);
++    std.debug.assert(@sizeOf(SpawnAction) == 32);
++}
++
++pub fn spawn(
++    path: [*:0]const u8,
++    argv: [*:null]const ?[*:0]const u8,
++    envp: [*:null]const ?[*:0]const u8,
++    args: ?*const SpawnArgs,
++) usize {
++    while (true) {
++        const r = SYS_spawn(
++            @bitCast(@intFromPtr(path)),
++            @bitCast(@intFromPtr(argv)),
++            @bitCast(@intFromPtr(envp)),
++            @bitCast(@intFromPtr(args)),
++        );
++        if (!syscallAgain(r)) return @bitCast(r);
++    }
++}
++
++pub fn syscall_fork() usize {
++    return @bitCast(SYS_fork());
++}
++
++pub const ThreadBoot = extern struct {
++    func: *const fn (arg: usize) callconv(.c) u8,
++    arg: usize,
++    wasm_tls: ?[*]u8,
++};
++
++/// Secondary thread entry point (`docs/abi.md` section 7).
++/// Exported as `__submilli_thread_start` by `std.start` when `!builtin.link_libc`.
++pub fn threadStartImpl(boot_ptr: i64) callconv(.c) void {
++    const boot: *const ThreadBoot = @ptrFromInt(@as(usize, @bitCast(boot_ptr)));
++    const func = boot.func;
++    const arg = boot.arg;
++    const wasm_tls = boot.wasm_tls;
++
++    if (wasm_tls) |tls_ptr| {
++        __wasm_init_tls(tls_ptr);
++    }
++
++    const code = func(arg);
++    while (true) {
++        _ = sys.SYS_exit(@intCast(code));
++    }
++}
++
++pub fn clone(
++    func: *const fn (arg: usize) callconv(.c) u8,
++    stack: usize,
++    flags: u32,
++    arg: usize,
++    ptid: ?*i32,
++    tp: usize,
++    ctid: ?*i32,
++) usize {
++    if ((flags & linux.CLONE.THREAD) == 0) {
++        return @bitCast(@as(i64, -@as(i64, @intFromEnum(linux.E.NOSYS))));
++    }
++
++    const sp = (stack - @sizeOf(ThreadBoot)) & ~@as(usize, 15);
++    const boot: *ThreadBoot = @ptrFromInt(sp);
++    boot.* = .{
++        .func = func,
++        .arg = arg,
++        .wasm_tls = if (tp != 0) @ptrFromInt(tp) else null,
++    };
++    const r = SYS_thread_clone(
++        @intCast(flags),
++        @bitCast(sp),
++        @bitCast(@intFromPtr(ptid)),
++        @bitCast(@intFromPtr(boot)),
++        @bitCast(@intFromPtr(ctid)),
++    );
++    return @bitCast(r);
++}
++
++pub fn unmapself(base: usize, len: usize) noreturn {
++    _ = sys.SYS_munmap(@bitCast(base), @bitCast(len));
++    while (true) {
++        _ = sys.SYS_exit(0);
++    }
++}
++
++pub const restore = restore_rt;
++
++pub fn restore_rt() callconv(.c) void {}
++
++pub const VDSO = void;
++pub const time_t = i64;
++
++/// Typed `linux.SYS_*` imports namespace.
++/// Declarations are lazily analyzed by Zig, so only called syscalls are imported.
++pub const sys = struct {
++
++    pub extern "linux" fn SYS_io_setup(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_io_destroy(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_io_submit(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_io_cancel(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_io_getevents(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_setxattr(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_lsetxattr(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_fsetxattr(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_getxattr(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_lgetxattr(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_fgetxattr(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_listxattr(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_llistxattr(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_flistxattr(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_removexattr(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_lremovexattr(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_fremovexattr(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_getcwd(a1: i64, a2: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_lookup_dcookie(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_eventfd2(a1: i32, a2: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_epoll_create1(a1: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_epoll_ctl(a1: i32, a2: i32, a3: i32, a4: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_epoll_pwait(a1: i32, a2: i64, a3: i32, a4: i32, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_dup(a1: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_dup3(a1: i32, a2: i32, a3: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_fcntl(a1: i32, a2: i32, a3: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_inotify_init1(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_inotify_add_watch(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_inotify_rm_watch(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_ioctl(a1: i32, a2: i64, a3: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_ioprio_set(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_ioprio_get(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_flock(a1: i32, a2: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_mknodat(a1: i32, a2: i64, a3: i32, a4: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_mkdirat(a1: i32, a2: i64, a3: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_unlinkat(a1: i32, a2: i64, a3: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_symlinkat(a1: i64, a2: i32, a3: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_linkat(a1: i32, a2: i64, a3: i32, a4: i64, a5: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_renameat(a1: i32, a2: i64, a3: i32, a4: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_umount2(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_mount(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_pivot_root(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_nfsservctl(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_statfs(a1: i64, a2: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_fstatfs(a1: i32, a2: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_truncate(a1: i64, a2: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_ftruncate(a1: i32, a2: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_fallocate(a1: i32, a2: i32, a3: i64, a4: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_faccessat(a1: i32, a2: i64, a3: i32, a4: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_chdir(a1: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_fchdir(a1: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_chroot(a1: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_fchmod(a1: i32, a2: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_fchmodat(a1: i32, a2: i64, a3: i32, a4: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_fchownat(a1: i32, a2: i64, a3: i32, a4: i32, a5: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_fchown(a1: i32, a2: i32, a3: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_openat(a1: i32, a2: i64, a3: i32, a4: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_close(a1: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_vhangup(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_pipe2(a1: i64, a2: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_quotactl(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_getdents64(a1: i32, a2: i64, a3: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_lseek(a1: i32, a2: i64, a3: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_read(a1: i32, a2: i64, a3: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_write(a1: i32, a2: i64, a3: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_readv(a1: i32, a2: i64, a3: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_writev(a1: i32, a2: i64, a3: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_pread64(a1: i32, a2: i64, a3: i64, a4: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_pwrite64(a1: i32, a2: i64, a3: i64, a4: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_preadv(a1: i32, a2: i64, a3: i32, a4: i64, a5: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_pwritev(a1: i32, a2: i64, a3: i32, a4: i64, a5: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_sendfile(a1: i32, a2: i32, a3: i64, a4: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_pselect6(a1: i32, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_ppoll(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_signalfd4(a1: i32, a2: i64, a3: i64, a4: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_vmsplice(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_splice(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_tee(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_readlinkat(a1: i32, a2: i64, a3: i64, a4: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_newfstatat(a1: i32, a2: i64, a3: i64, a4: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_fstat(a1: i32, a2: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_sync() callconv(.c) i64;
++    pub extern "linux" fn SYS_fsync(a1: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_fdatasync(a1: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_sync_file_range(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_timerfd_create(a1: i32, a2: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_timerfd_settime(a1: i32, a2: i32, a3: i64, a4: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_timerfd_gettime(a1: i32, a2: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_utimensat(a1: i32, a2: i64, a3: i64, a4: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_acct(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_capget(a1: i64, a2: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_capset(a1: i64, a2: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_personality(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_exit(a1: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_exit_group(a1: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_waitid(a1: i32, a2: i32, a3: i64, a4: i32, a5: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_set_tid_address(a1: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_unshare(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_futex(a1: i64, a2: i32, a3: i32, a4: i64, a5: i64, a6: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_set_robust_list(a1: i64, a2: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_get_robust_list(a1: i32, a2: i64, a3: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_nanosleep(a1: i64, a2: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_getitimer(a1: i32, a2: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_setitimer(a1: i32, a2: i64, a3: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_kexec_load(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_init_module(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_delete_module(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_timer_create(a1: i32, a2: i64, a3: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_timer_gettime(a1: i64, a2: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_timer_getoverrun(a1: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_timer_settime(a1: i64, a2: i32, a3: i64, a4: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_timer_delete(a1: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_clock_settime(a1: i32, a2: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_clock_gettime(a1: i32, a2: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_clock_getres(a1: i32, a2: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_clock_nanosleep(a1: i32, a2: i32, a3: i64, a4: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_syslog(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_ptrace(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_sched_setparam(a1: i32, a2: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_sched_setscheduler(a1: i32, a2: i32, a3: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_sched_getscheduler(a1: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_sched_getparam(a1: i32, a2: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_sched_setaffinity(a1: i32, a2: i64, a3: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_sched_getaffinity(a1: i32, a2: i64, a3: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_sched_yield() callconv(.c) i64;
++    pub extern "linux" fn SYS_sched_get_priority_max(a1: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_sched_get_priority_min(a1: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_sched_rr_get_interval(a1: i32, a2: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_restart_syscall(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_kill(a1: i32, a2: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_tkill(a1: i32, a2: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_tgkill(a1: i32, a2: i32, a3: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_sigaltstack(a1: i64, a2: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_rt_sigsuspend(a1: i64, a2: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_rt_sigaction(a1: i32, a2: i64, a3: i64, a4: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_rt_sigprocmask(a1: i32, a2: i64, a3: i64, a4: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_rt_sigpending(a1: i64, a2: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_rt_sigtimedwait(a1: i64, a2: i64, a3: i64, a4: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_rt_sigqueueinfo(a1: i32, a2: i32, a3: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_rt_sigreturn(a1: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_setpriority(a1: i32, a2: i32, a3: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_getpriority(a1: i32, a2: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_reboot(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_setregid(a1: i32, a2: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_setgid(a1: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_setreuid(a1: i32, a2: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_setuid(a1: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_setresuid(a1: i32, a2: i32, a3: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_getresuid(a1: i64, a2: i64, a3: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_setresgid(a1: i32, a2: i32, a3: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_getresgid(a1: i64, a2: i64, a3: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_setfsuid(a1: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_setfsgid(a1: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_times(a1: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_setpgid(a1: i32, a2: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_getpgid(a1: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_getsid(a1: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_setsid() callconv(.c) i64;
++    pub extern "linux" fn SYS_getgroups(a1: i32, a2: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_setgroups(a1: i32, a2: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_uname(a1: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_sethostname(a1: i64, a2: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_setdomainname(a1: i64, a2: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_getrlimit(a1: i32, a2: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_setrlimit(a1: i32, a2: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_getrusage(a1: i32, a2: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_umask(a1: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_prctl(a1: i32, a2: i64, a3: i64, a4: i64, a5: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_getcpu(a1: i64, a2: i64, a3: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_gettimeofday(a1: i64, a2: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_settimeofday(a1: i64, a2: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_adjtimex(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_getpid() callconv(.c) i64;
++    pub extern "linux" fn SYS_getppid() callconv(.c) i64;
++    pub extern "linux" fn SYS_getuid() callconv(.c) i64;
++    pub extern "linux" fn SYS_geteuid() callconv(.c) i64;
++    pub extern "linux" fn SYS_getgid() callconv(.c) i64;
++    pub extern "linux" fn SYS_getegid() callconv(.c) i64;
++    pub extern "linux" fn SYS_gettid() callconv(.c) i64;
++    pub extern "linux" fn SYS_sysinfo(a1: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_mq_open(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_mq_unlink(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_mq_timedsend(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_mq_timedreceive(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_mq_notify(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_mq_getsetattr(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_msgget(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_msgctl(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_msgrcv(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_msgsnd(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_semget(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_semctl(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_semtimedop(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_semop(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_shmget(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_shmctl(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_shmat(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_shmdt(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_socket(a1: i32, a2: i32, a3: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_socketpair(a1: i32, a2: i32, a3: i32, a4: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_bind(a1: i32, a2: i64, a3: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_listen(a1: i32, a2: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_accept(a1: i32, a2: i64, a3: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_connect(a1: i32, a2: i64, a3: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_getsockname(a1: i32, a2: i64, a3: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_getpeername(a1: i32, a2: i64, a3: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_sendto(a1: i32, a2: i64, a3: i64, a4: i32, a5: i64, a6: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_recvfrom(a1: i32, a2: i64, a3: i64, a4: i32, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_setsockopt(a1: i32, a2: i32, a3: i32, a4: i64, a5: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_getsockopt(a1: i32, a2: i32, a3: i32, a4: i64, a5: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_shutdown(a1: i32, a2: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_sendmsg(a1: i32, a2: i64, a3: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_recvmsg(a1: i32, a2: i64, a3: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_readahead(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_brk(a1: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_munmap(a1: i64, a2: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_mremap(a1: i64, a2: i64, a3: i64, a4: i32, a5: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_add_key(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_request_key(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_keyctl(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_clone(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_execve(a1: i64, a2: i64, a3: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_mmap(a1: i64, a2: i64, a3: i32, a4: i32, a5: i32, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_fadvise64(a1: i32, a2: i64, a3: i64, a4: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_swapon(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_swapoff(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_mprotect(a1: i64, a2: i64, a3: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_msync(a1: i64, a2: i64, a3: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_mlock(a1: i64, a2: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_munlock(a1: i64, a2: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_mlockall(a1: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_munlockall() callconv(.c) i64;
++    pub extern "linux" fn SYS_mincore(a1: i64, a2: i64, a3: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_madvise(a1: i64, a2: i64, a3: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_remap_file_pages(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_mbind(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_get_mempolicy(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_set_mempolicy(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_migrate_pages(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_move_pages(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_rt_tgsigqueueinfo(a1: i32, a2: i32, a3: i32, a4: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_perf_event_open(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_accept4(a1: i32, a2: i64, a3: i64, a4: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_recvmmsg(a1: i32, a2: i64, a3: i32, a4: i32, a5: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_riscv_hwprobe(a1: i64, a2: i64, a3: i64, a4: i64, a5: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_riscv_flush_icache(a1: i64, a2: i64, a3: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_wait4(a1: i32, a2: i64, a3: i32, a4: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_prlimit64(a1: i32, a2: i32, a3: i64, a4: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_fanotify_init(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_fanotify_mark(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_name_to_handle_at(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_open_by_handle_at(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_clock_adjtime(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_syncfs(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_setns(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_sendmmsg(a1: i32, a2: i64, a3: i32, a4: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_process_vm_readv(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_process_vm_writev(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_kcmp(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_finit_module(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_sched_setattr(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_sched_getattr(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_renameat2(a1: i32, a2: i64, a3: i32, a4: i64, a5: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_seccomp(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_getrandom(a1: i64, a2: i64, a3: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_memfd_create(a1: i64, a2: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_bpf(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_execveat(a1: i32, a2: i64, a3: i64, a4: i64, a5: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_userfaultfd(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_membarrier(a1: i32, a2: i32, a3: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_mlock2(a1: i64, a2: i64, a3: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_copy_file_range(a1: i32, a2: i64, a3: i32, a4: i64, a5: i64, a6: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_preadv2(a1: i32, a2: i64, a3: i32, a4: i64, a5: i64, a6: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_pwritev2(a1: i32, a2: i64, a3: i32, a4: i64, a5: i64, a6: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_pkey_mprotect(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_pkey_alloc(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_pkey_free(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_statx(a1: i32, a2: i64, a3: i32, a4: i32, a5: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_io_pgetevents(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_rseq(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_kexec_file_load(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_pidfd_send_signal(a1: i32, a2: i32, a3: i64, a4: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_io_uring_setup(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_io_uring_enter(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_io_uring_register(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_open_tree(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_move_mount(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_fsopen(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_fsconfig(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_fsmount(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_fspick(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_pidfd_open(a1: i32, a2: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_clone3(a1: i64, a2: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_close_range(a1: i32, a2: i32, a3: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_openat2(a1: i32, a2: i64, a3: i64, a4: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_pidfd_getfd(a1: i32, a2: i32, a3: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_faccessat2(a1: i32, a2: i64, a3: i32, a4: i32) callconv(.c) i64;
++    pub extern "linux" fn SYS_process_madvise(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_epoll_pwait2(a1: i32, a2: i64, a3: i32, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_mount_setattr(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_landlock_create_ruleset(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_landlock_add_rule(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_landlock_restrict_self(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_process_mrelease(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_futex_waitv(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_set_mempolicy_home_node(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_cachestat(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) callconv(.c) i64;
++    pub extern "linux" fn SYS_fchmodat2(a1: i32, a2: i64, a3: i32, a4: i32) callconv(.c) i64;
++};
++
++inline fn rawDispatch(
++    comptime nr: usize,
++    a1: usize,
++    a2: usize,
++    a3: usize,
++    a4: usize,
++    a5: usize,
++    a6: usize,
++) i64 {
++    return switch (nr) {
++
++        0 => sys.SYS_io_setup(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        1 => sys.SYS_io_destroy(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        2 => sys.SYS_io_submit(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        3 => sys.SYS_io_cancel(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        4 => sys.SYS_io_getevents(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        5 => sys.SYS_setxattr(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        6 => sys.SYS_lsetxattr(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        7 => sys.SYS_fsetxattr(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        8 => sys.SYS_getxattr(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        9 => sys.SYS_lgetxattr(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        10 => sys.SYS_fgetxattr(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        11 => sys.SYS_listxattr(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        12 => sys.SYS_llistxattr(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        13 => sys.SYS_flistxattr(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        14 => sys.SYS_removexattr(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        15 => sys.SYS_lremovexattr(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        16 => sys.SYS_fremovexattr(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        17 => sys.SYS_getcwd(@bitCast(a1), @bitCast(a2)),
++        18 => sys.SYS_lookup_dcookie(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        19 => sys.SYS_eventfd2(@truncate(@as(i64, @bitCast(a1))), @truncate(@as(i64, @bitCast(a2)))),
++        20 => sys.SYS_epoll_create1(@truncate(@as(i64, @bitCast(a1)))),
++        21 => sys.SYS_epoll_ctl(@truncate(@as(i64, @bitCast(a1))), @truncate(@as(i64, @bitCast(a2))), @truncate(@as(i64, @bitCast(a3))), @bitCast(a4)),
++        22 => sys.SYS_epoll_pwait(@truncate(@as(i64, @bitCast(a1))), @bitCast(a2), @truncate(@as(i64, @bitCast(a3))), @truncate(@as(i64, @bitCast(a4))), @bitCast(a5), @bitCast(a6)),
++        23 => sys.SYS_dup(@truncate(@as(i64, @bitCast(a1)))),
++        24 => sys.SYS_dup3(@truncate(@as(i64, @bitCast(a1))), @truncate(@as(i64, @bitCast(a2))), @truncate(@as(i64, @bitCast(a3)))),
++        25 => sys.SYS_fcntl(@truncate(@as(i64, @bitCast(a1))), @truncate(@as(i64, @bitCast(a2))), @bitCast(a3)),
++        26 => sys.SYS_inotify_init1(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        27 => sys.SYS_inotify_add_watch(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        28 => sys.SYS_inotify_rm_watch(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        29 => sys.SYS_ioctl(@truncate(@as(i64, @bitCast(a1))), @bitCast(a2), @bitCast(a3)),
++        30 => sys.SYS_ioprio_set(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        31 => sys.SYS_ioprio_get(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        32 => sys.SYS_flock(@truncate(@as(i64, @bitCast(a1))), @truncate(@as(i64, @bitCast(a2)))),
++        33 => sys.SYS_mknodat(@truncate(@as(i64, @bitCast(a1))), @bitCast(a2), @truncate(@as(i64, @bitCast(a3))), @bitCast(a4)),
++        34 => sys.SYS_mkdirat(@truncate(@as(i64, @bitCast(a1))), @bitCast(a2), @truncate(@as(i64, @bitCast(a3)))),
++        35 => sys.SYS_unlinkat(@truncate(@as(i64, @bitCast(a1))), @bitCast(a2), @truncate(@as(i64, @bitCast(a3)))),
++        36 => sys.SYS_symlinkat(@bitCast(a1), @truncate(@as(i64, @bitCast(a2))), @bitCast(a3)),
++        37 => sys.SYS_linkat(@truncate(@as(i64, @bitCast(a1))), @bitCast(a2), @truncate(@as(i64, @bitCast(a3))), @bitCast(a4), @truncate(@as(i64, @bitCast(a5)))),
++        38 => sys.SYS_renameat(@truncate(@as(i64, @bitCast(a1))), @bitCast(a2), @truncate(@as(i64, @bitCast(a3))), @bitCast(a4)),
++        39 => sys.SYS_umount2(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        40 => sys.SYS_mount(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        41 => sys.SYS_pivot_root(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        42 => sys.SYS_nfsservctl(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        43 => sys.SYS_statfs(@bitCast(a1), @bitCast(a2)),
++        44 => sys.SYS_fstatfs(@truncate(@as(i64, @bitCast(a1))), @bitCast(a2)),
++        45 => sys.SYS_truncate(@bitCast(a1), @bitCast(a2)),
++        46 => sys.SYS_ftruncate(@truncate(@as(i64, @bitCast(a1))), @bitCast(a2)),
++        47 => sys.SYS_fallocate(@truncate(@as(i64, @bitCast(a1))), @truncate(@as(i64, @bitCast(a2))), @bitCast(a3), @bitCast(a4)),
++        48 => sys.SYS_faccessat(@truncate(@as(i64, @bitCast(a1))), @bitCast(a2), @truncate(@as(i64, @bitCast(a3))), @truncate(@as(i64, @bitCast(a4)))),
++        49 => sys.SYS_chdir(@bitCast(a1)),
++        50 => sys.SYS_fchdir(@truncate(@as(i64, @bitCast(a1)))),
++        51 => sys.SYS_chroot(@bitCast(a1)),
++        52 => sys.SYS_fchmod(@truncate(@as(i64, @bitCast(a1))), @truncate(@as(i64, @bitCast(a2)))),
++        53 => sys.SYS_fchmodat(@truncate(@as(i64, @bitCast(a1))), @bitCast(a2), @truncate(@as(i64, @bitCast(a3))), @truncate(@as(i64, @bitCast(a4)))),
++        54 => sys.SYS_fchownat(@truncate(@as(i64, @bitCast(a1))), @bitCast(a2), @truncate(@as(i64, @bitCast(a3))), @truncate(@as(i64, @bitCast(a4))), @truncate(@as(i64, @bitCast(a5)))),
++        55 => sys.SYS_fchown(@truncate(@as(i64, @bitCast(a1))), @truncate(@as(i64, @bitCast(a2))), @truncate(@as(i64, @bitCast(a3)))),
++        56 => sys.SYS_openat(@truncate(@as(i64, @bitCast(a1))), @bitCast(a2), @truncate(@as(i64, @bitCast(a3))), @truncate(@as(i64, @bitCast(a4)))),
++        57 => sys.SYS_close(@truncate(@as(i64, @bitCast(a1)))),
++        58 => sys.SYS_vhangup(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        59 => sys.SYS_pipe2(@bitCast(a1), @truncate(@as(i64, @bitCast(a2)))),
++        60 => sys.SYS_quotactl(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        61 => sys.SYS_getdents64(@truncate(@as(i64, @bitCast(a1))), @bitCast(a2), @bitCast(a3)),
++        62 => sys.SYS_lseek(@truncate(@as(i64, @bitCast(a1))), @bitCast(a2), @truncate(@as(i64, @bitCast(a3)))),
++        63 => sys.SYS_read(@truncate(@as(i64, @bitCast(a1))), @bitCast(a2), @bitCast(a3)),
++        64 => sys.SYS_write(@truncate(@as(i64, @bitCast(a1))), @bitCast(a2), @bitCast(a3)),
++        65 => sys.SYS_readv(@truncate(@as(i64, @bitCast(a1))), @bitCast(a2), @truncate(@as(i64, @bitCast(a3)))),
++        66 => sys.SYS_writev(@truncate(@as(i64, @bitCast(a1))), @bitCast(a2), @truncate(@as(i64, @bitCast(a3)))),
++        67 => sys.SYS_pread64(@truncate(@as(i64, @bitCast(a1))), @bitCast(a2), @bitCast(a3), @bitCast(a4)),
++        68 => sys.SYS_pwrite64(@truncate(@as(i64, @bitCast(a1))), @bitCast(a2), @bitCast(a3), @bitCast(a4)),
++        69 => sys.SYS_preadv(@truncate(@as(i64, @bitCast(a1))), @bitCast(a2), @truncate(@as(i64, @bitCast(a3))), @bitCast(a4), @bitCast(a5)),
++        70 => sys.SYS_pwritev(@truncate(@as(i64, @bitCast(a1))), @bitCast(a2), @truncate(@as(i64, @bitCast(a3))), @bitCast(a4), @bitCast(a5)),
++        71 => sys.SYS_sendfile(@truncate(@as(i64, @bitCast(a1))), @truncate(@as(i64, @bitCast(a2))), @bitCast(a3), @bitCast(a4)),
++        72 => sys.SYS_pselect6(@truncate(@as(i64, @bitCast(a1))), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        73 => sys.SYS_ppoll(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5)),
++        74 => sys.SYS_signalfd4(@truncate(@as(i64, @bitCast(a1))), @bitCast(a2), @bitCast(a3), @truncate(@as(i64, @bitCast(a4)))),
++        75 => sys.SYS_vmsplice(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        76 => sys.SYS_splice(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        77 => sys.SYS_tee(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        78 => sys.SYS_readlinkat(@truncate(@as(i64, @bitCast(a1))), @bitCast(a2), @bitCast(a3), @bitCast(a4)),
++        79 => sys.SYS_newfstatat(@truncate(@as(i64, @bitCast(a1))), @bitCast(a2), @bitCast(a3), @truncate(@as(i64, @bitCast(a4)))),
++        80 => sys.SYS_fstat(@truncate(@as(i64, @bitCast(a1))), @bitCast(a2)),
++        81 => sys.SYS_sync(),
++        82 => sys.SYS_fsync(@truncate(@as(i64, @bitCast(a1)))),
++        83 => sys.SYS_fdatasync(@truncate(@as(i64, @bitCast(a1)))),
++        84 => sys.SYS_sync_file_range(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        85 => sys.SYS_timerfd_create(@truncate(@as(i64, @bitCast(a1))), @truncate(@as(i64, @bitCast(a2)))),
++        86 => sys.SYS_timerfd_settime(@truncate(@as(i64, @bitCast(a1))), @truncate(@as(i64, @bitCast(a2))), @bitCast(a3), @bitCast(a4)),
++        87 => sys.SYS_timerfd_gettime(@truncate(@as(i64, @bitCast(a1))), @bitCast(a2)),
++        88 => sys.SYS_utimensat(@truncate(@as(i64, @bitCast(a1))), @bitCast(a2), @bitCast(a3), @truncate(@as(i64, @bitCast(a4)))),
++        89 => sys.SYS_acct(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        90 => sys.SYS_capget(@bitCast(a1), @bitCast(a2)),
++        91 => sys.SYS_capset(@bitCast(a1), @bitCast(a2)),
++        92 => sys.SYS_personality(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        93 => sys.SYS_exit(@truncate(@as(i64, @bitCast(a1)))),
++        94 => sys.SYS_exit_group(@truncate(@as(i64, @bitCast(a1)))),
++        95 => sys.SYS_waitid(@truncate(@as(i64, @bitCast(a1))), @truncate(@as(i64, @bitCast(a2))), @bitCast(a3), @truncate(@as(i64, @bitCast(a4))), @bitCast(a5)),
++        96 => sys.SYS_set_tid_address(@bitCast(a1)),
++        97 => sys.SYS_unshare(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        98 => sys.SYS_futex(@bitCast(a1), @truncate(@as(i64, @bitCast(a2))), @truncate(@as(i64, @bitCast(a3))), @bitCast(a4), @bitCast(a5), @truncate(@as(i64, @bitCast(a6)))),
++        99 => sys.SYS_set_robust_list(@bitCast(a1), @bitCast(a2)),
++        100 => sys.SYS_get_robust_list(@truncate(@as(i64, @bitCast(a1))), @bitCast(a2), @bitCast(a3)),
++        101 => sys.SYS_nanosleep(@bitCast(a1), @bitCast(a2)),
++        102 => sys.SYS_getitimer(@truncate(@as(i64, @bitCast(a1))), @bitCast(a2)),
++        103 => sys.SYS_setitimer(@truncate(@as(i64, @bitCast(a1))), @bitCast(a2), @bitCast(a3)),
++        104 => sys.SYS_kexec_load(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        105 => sys.SYS_init_module(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        106 => sys.SYS_delete_module(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        107 => sys.SYS_timer_create(@truncate(@as(i64, @bitCast(a1))), @bitCast(a2), @bitCast(a3)),
++        108 => sys.SYS_timer_gettime(@bitCast(a1), @bitCast(a2)),
++        109 => sys.SYS_timer_getoverrun(@bitCast(a1)),
++        110 => sys.SYS_timer_settime(@bitCast(a1), @truncate(@as(i64, @bitCast(a2))), @bitCast(a3), @bitCast(a4)),
++        111 => sys.SYS_timer_delete(@bitCast(a1)),
++        112 => sys.SYS_clock_settime(@truncate(@as(i64, @bitCast(a1))), @bitCast(a2)),
++        113 => sys.SYS_clock_gettime(@truncate(@as(i64, @bitCast(a1))), @bitCast(a2)),
++        114 => sys.SYS_clock_getres(@truncate(@as(i64, @bitCast(a1))), @bitCast(a2)),
++        115 => sys.SYS_clock_nanosleep(@truncate(@as(i64, @bitCast(a1))), @truncate(@as(i64, @bitCast(a2))), @bitCast(a3), @bitCast(a4)),
++        116 => sys.SYS_syslog(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        117 => sys.SYS_ptrace(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        118 => sys.SYS_sched_setparam(@truncate(@as(i64, @bitCast(a1))), @bitCast(a2)),
++        119 => sys.SYS_sched_setscheduler(@truncate(@as(i64, @bitCast(a1))), @truncate(@as(i64, @bitCast(a2))), @bitCast(a3)),
++        120 => sys.SYS_sched_getscheduler(@truncate(@as(i64, @bitCast(a1)))),
++        121 => sys.SYS_sched_getparam(@truncate(@as(i64, @bitCast(a1))), @bitCast(a2)),
++        122 => sys.SYS_sched_setaffinity(@truncate(@as(i64, @bitCast(a1))), @bitCast(a2), @bitCast(a3)),
++        123 => sys.SYS_sched_getaffinity(@truncate(@as(i64, @bitCast(a1))), @bitCast(a2), @bitCast(a3)),
++        124 => sys.SYS_sched_yield(),
++        125 => sys.SYS_sched_get_priority_max(@truncate(@as(i64, @bitCast(a1)))),
++        126 => sys.SYS_sched_get_priority_min(@truncate(@as(i64, @bitCast(a1)))),
++        127 => sys.SYS_sched_rr_get_interval(@truncate(@as(i64, @bitCast(a1))), @bitCast(a2)),
++        128 => sys.SYS_restart_syscall(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        129 => sys.SYS_kill(@truncate(@as(i64, @bitCast(a1))), @truncate(@as(i64, @bitCast(a2)))),
++        130 => sys.SYS_tkill(@truncate(@as(i64, @bitCast(a1))), @truncate(@as(i64, @bitCast(a2)))),
++        131 => sys.SYS_tgkill(@truncate(@as(i64, @bitCast(a1))), @truncate(@as(i64, @bitCast(a2))), @truncate(@as(i64, @bitCast(a3)))),
++        132 => sys.SYS_sigaltstack(@bitCast(a1), @bitCast(a2)),
++        133 => sys.SYS_rt_sigsuspend(@bitCast(a1), @bitCast(a2)),
++        134 => sys.SYS_rt_sigaction(@truncate(@as(i64, @bitCast(a1))), @bitCast(a2), @bitCast(a3), @bitCast(a4)),
++        135 => sys.SYS_rt_sigprocmask(@truncate(@as(i64, @bitCast(a1))), @bitCast(a2), @bitCast(a3), @bitCast(a4)),
++        136 => sys.SYS_rt_sigpending(@bitCast(a1), @bitCast(a2)),
++        137 => sys.SYS_rt_sigtimedwait(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4)),
++        138 => sys.SYS_rt_sigqueueinfo(@truncate(@as(i64, @bitCast(a1))), @truncate(@as(i64, @bitCast(a2))), @bitCast(a3)),
++        139 => sys.SYS_rt_sigreturn(@bitCast(a1)),
++        140 => sys.SYS_setpriority(@truncate(@as(i64, @bitCast(a1))), @truncate(@as(i64, @bitCast(a2))), @truncate(@as(i64, @bitCast(a3)))),
++        141 => sys.SYS_getpriority(@truncate(@as(i64, @bitCast(a1))), @truncate(@as(i64, @bitCast(a2)))),
++        142 => sys.SYS_reboot(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        143 => sys.SYS_setregid(@truncate(@as(i64, @bitCast(a1))), @truncate(@as(i64, @bitCast(a2)))),
++        144 => sys.SYS_setgid(@truncate(@as(i64, @bitCast(a1)))),
++        145 => sys.SYS_setreuid(@truncate(@as(i64, @bitCast(a1))), @truncate(@as(i64, @bitCast(a2)))),
++        146 => sys.SYS_setuid(@truncate(@as(i64, @bitCast(a1)))),
++        147 => sys.SYS_setresuid(@truncate(@as(i64, @bitCast(a1))), @truncate(@as(i64, @bitCast(a2))), @truncate(@as(i64, @bitCast(a3)))),
++        148 => sys.SYS_getresuid(@bitCast(a1), @bitCast(a2), @bitCast(a3)),
++        149 => sys.SYS_setresgid(@truncate(@as(i64, @bitCast(a1))), @truncate(@as(i64, @bitCast(a2))), @truncate(@as(i64, @bitCast(a3)))),
++        150 => sys.SYS_getresgid(@bitCast(a1), @bitCast(a2), @bitCast(a3)),
++        151 => sys.SYS_setfsuid(@truncate(@as(i64, @bitCast(a1)))),
++        152 => sys.SYS_setfsgid(@truncate(@as(i64, @bitCast(a1)))),
++        153 => sys.SYS_times(@bitCast(a1)),
++        154 => sys.SYS_setpgid(@truncate(@as(i64, @bitCast(a1))), @truncate(@as(i64, @bitCast(a2)))),
++        155 => sys.SYS_getpgid(@truncate(@as(i64, @bitCast(a1)))),
++        156 => sys.SYS_getsid(@truncate(@as(i64, @bitCast(a1)))),
++        157 => sys.SYS_setsid(),
++        158 => sys.SYS_getgroups(@truncate(@as(i64, @bitCast(a1))), @bitCast(a2)),
++        159 => sys.SYS_setgroups(@truncate(@as(i64, @bitCast(a1))), @bitCast(a2)),
++        160 => sys.SYS_uname(@bitCast(a1)),
++        161 => sys.SYS_sethostname(@bitCast(a1), @bitCast(a2)),
++        162 => sys.SYS_setdomainname(@bitCast(a1), @bitCast(a2)),
++        163 => sys.SYS_getrlimit(@truncate(@as(i64, @bitCast(a1))), @bitCast(a2)),
++        164 => sys.SYS_setrlimit(@truncate(@as(i64, @bitCast(a1))), @bitCast(a2)),
++        165 => sys.SYS_getrusage(@truncate(@as(i64, @bitCast(a1))), @bitCast(a2)),
++        166 => sys.SYS_umask(@truncate(@as(i64, @bitCast(a1)))),
++        167 => sys.SYS_prctl(@truncate(@as(i64, @bitCast(a1))), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5)),
++        168 => sys.SYS_getcpu(@bitCast(a1), @bitCast(a2), @bitCast(a3)),
++        169 => sys.SYS_gettimeofday(@bitCast(a1), @bitCast(a2)),
++        170 => sys.SYS_settimeofday(@bitCast(a1), @bitCast(a2)),
++        171 => sys.SYS_adjtimex(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        172 => sys.SYS_getpid(),
++        173 => sys.SYS_getppid(),
++        174 => sys.SYS_getuid(),
++        175 => sys.SYS_geteuid(),
++        176 => sys.SYS_getgid(),
++        177 => sys.SYS_getegid(),
++        178 => sys.SYS_gettid(),
++        179 => sys.SYS_sysinfo(@bitCast(a1)),
++        180 => sys.SYS_mq_open(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        181 => sys.SYS_mq_unlink(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        182 => sys.SYS_mq_timedsend(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        183 => sys.SYS_mq_timedreceive(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        184 => sys.SYS_mq_notify(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        185 => sys.SYS_mq_getsetattr(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        186 => sys.SYS_msgget(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        187 => sys.SYS_msgctl(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        188 => sys.SYS_msgrcv(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        189 => sys.SYS_msgsnd(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        190 => sys.SYS_semget(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        191 => sys.SYS_semctl(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        192 => sys.SYS_semtimedop(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        193 => sys.SYS_semop(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        194 => sys.SYS_shmget(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        195 => sys.SYS_shmctl(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        196 => sys.SYS_shmat(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        197 => sys.SYS_shmdt(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        198 => sys.SYS_socket(@truncate(@as(i64, @bitCast(a1))), @truncate(@as(i64, @bitCast(a2))), @truncate(@as(i64, @bitCast(a3)))),
++        199 => sys.SYS_socketpair(@truncate(@as(i64, @bitCast(a1))), @truncate(@as(i64, @bitCast(a2))), @truncate(@as(i64, @bitCast(a3))), @bitCast(a4)),
++        200 => sys.SYS_bind(@truncate(@as(i64, @bitCast(a1))), @bitCast(a2), @truncate(@as(i64, @bitCast(a3)))),
++        201 => sys.SYS_listen(@truncate(@as(i64, @bitCast(a1))), @truncate(@as(i64, @bitCast(a2)))),
++        202 => sys.SYS_accept(@truncate(@as(i64, @bitCast(a1))), @bitCast(a2), @bitCast(a3)),
++        203 => sys.SYS_connect(@truncate(@as(i64, @bitCast(a1))), @bitCast(a2), @truncate(@as(i64, @bitCast(a3)))),
++        204 => sys.SYS_getsockname(@truncate(@as(i64, @bitCast(a1))), @bitCast(a2), @bitCast(a3)),
++        205 => sys.SYS_getpeername(@truncate(@as(i64, @bitCast(a1))), @bitCast(a2), @bitCast(a3)),
++        206 => sys.SYS_sendto(@truncate(@as(i64, @bitCast(a1))), @bitCast(a2), @bitCast(a3), @truncate(@as(i64, @bitCast(a4))), @bitCast(a5), @truncate(@as(i64, @bitCast(a6)))),
++        207 => sys.SYS_recvfrom(@truncate(@as(i64, @bitCast(a1))), @bitCast(a2), @bitCast(a3), @truncate(@as(i64, @bitCast(a4))), @bitCast(a5), @bitCast(a6)),
++        208 => sys.SYS_setsockopt(@truncate(@as(i64, @bitCast(a1))), @truncate(@as(i64, @bitCast(a2))), @truncate(@as(i64, @bitCast(a3))), @bitCast(a4), @truncate(@as(i64, @bitCast(a5)))),
++        209 => sys.SYS_getsockopt(@truncate(@as(i64, @bitCast(a1))), @truncate(@as(i64, @bitCast(a2))), @truncate(@as(i64, @bitCast(a3))), @bitCast(a4), @bitCast(a5)),
++        210 => sys.SYS_shutdown(@truncate(@as(i64, @bitCast(a1))), @truncate(@as(i64, @bitCast(a2)))),
++        211 => sys.SYS_sendmsg(@truncate(@as(i64, @bitCast(a1))), @bitCast(a2), @truncate(@as(i64, @bitCast(a3)))),
++        212 => sys.SYS_recvmsg(@truncate(@as(i64, @bitCast(a1))), @bitCast(a2), @truncate(@as(i64, @bitCast(a3)))),
++        213 => sys.SYS_readahead(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        214 => sys.SYS_brk(@bitCast(a1)),
++        215 => sys.SYS_munmap(@bitCast(a1), @bitCast(a2)),
++        216 => sys.SYS_mremap(@bitCast(a1), @bitCast(a2), @bitCast(a3), @truncate(@as(i64, @bitCast(a4))), @bitCast(a5)),
++        217 => sys.SYS_add_key(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        218 => sys.SYS_request_key(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        219 => sys.SYS_keyctl(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        220 => sys.SYS_clone(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5)),
++        221 => sys.SYS_execve(@bitCast(a1), @bitCast(a2), @bitCast(a3)),
++        222 => sys.SYS_mmap(@bitCast(a1), @bitCast(a2), @truncate(@as(i64, @bitCast(a3))), @truncate(@as(i64, @bitCast(a4))), @truncate(@as(i64, @bitCast(a5))), @bitCast(a6)),
++        223 => sys.SYS_fadvise64(@truncate(@as(i64, @bitCast(a1))), @bitCast(a2), @bitCast(a3), @truncate(@as(i64, @bitCast(a4)))),
++        224 => sys.SYS_swapon(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        225 => sys.SYS_swapoff(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        226 => sys.SYS_mprotect(@bitCast(a1), @bitCast(a2), @truncate(@as(i64, @bitCast(a3)))),
++        227 => sys.SYS_msync(@bitCast(a1), @bitCast(a2), @truncate(@as(i64, @bitCast(a3)))),
++        228 => sys.SYS_mlock(@bitCast(a1), @bitCast(a2)),
++        229 => sys.SYS_munlock(@bitCast(a1), @bitCast(a2)),
++        230 => sys.SYS_mlockall(@truncate(@as(i64, @bitCast(a1)))),
++        231 => sys.SYS_munlockall(),
++        232 => sys.SYS_mincore(@bitCast(a1), @bitCast(a2), @bitCast(a3)),
++        233 => sys.SYS_madvise(@bitCast(a1), @bitCast(a2), @truncate(@as(i64, @bitCast(a3)))),
++        234 => sys.SYS_remap_file_pages(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        235 => sys.SYS_mbind(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        236 => sys.SYS_get_mempolicy(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        237 => sys.SYS_set_mempolicy(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        238 => sys.SYS_migrate_pages(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        239 => sys.SYS_move_pages(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        240 => sys.SYS_rt_tgsigqueueinfo(@truncate(@as(i64, @bitCast(a1))), @truncate(@as(i64, @bitCast(a2))), @truncate(@as(i64, @bitCast(a3))), @bitCast(a4)),
++        241 => sys.SYS_perf_event_open(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        242 => sys.SYS_accept4(@truncate(@as(i64, @bitCast(a1))), @bitCast(a2), @bitCast(a3), @truncate(@as(i64, @bitCast(a4)))),
++        243 => sys.SYS_recvmmsg(@truncate(@as(i64, @bitCast(a1))), @bitCast(a2), @truncate(@as(i64, @bitCast(a3))), @truncate(@as(i64, @bitCast(a4))), @bitCast(a5)),
++        258 => sys.SYS_riscv_hwprobe(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @truncate(@as(i64, @bitCast(a5)))),
++        259 => sys.SYS_riscv_flush_icache(@bitCast(a1), @bitCast(a2), @bitCast(a3)),
++        260 => sys.SYS_wait4(@truncate(@as(i64, @bitCast(a1))), @bitCast(a2), @truncate(@as(i64, @bitCast(a3))), @bitCast(a4)),
++        261 => sys.SYS_prlimit64(@truncate(@as(i64, @bitCast(a1))), @truncate(@as(i64, @bitCast(a2))), @bitCast(a3), @bitCast(a4)),
++        262 => sys.SYS_fanotify_init(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        263 => sys.SYS_fanotify_mark(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        264 => sys.SYS_name_to_handle_at(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        265 => sys.SYS_open_by_handle_at(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        266 => sys.SYS_clock_adjtime(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        267 => sys.SYS_syncfs(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        268 => sys.SYS_setns(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        269 => sys.SYS_sendmmsg(@truncate(@as(i64, @bitCast(a1))), @bitCast(a2), @truncate(@as(i64, @bitCast(a3))), @truncate(@as(i64, @bitCast(a4)))),
++        270 => sys.SYS_process_vm_readv(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        271 => sys.SYS_process_vm_writev(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        272 => sys.SYS_kcmp(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        273 => sys.SYS_finit_module(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        274 => sys.SYS_sched_setattr(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        275 => sys.SYS_sched_getattr(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        276 => sys.SYS_renameat2(@truncate(@as(i64, @bitCast(a1))), @bitCast(a2), @truncate(@as(i64, @bitCast(a3))), @bitCast(a4), @truncate(@as(i64, @bitCast(a5)))),
++        277 => sys.SYS_seccomp(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        278 => sys.SYS_getrandom(@bitCast(a1), @bitCast(a2), @truncate(@as(i64, @bitCast(a3)))),
++        279 => sys.SYS_memfd_create(@bitCast(a1), @truncate(@as(i64, @bitCast(a2)))),
++        280 => sys.SYS_bpf(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        281 => sys.SYS_execveat(@truncate(@as(i64, @bitCast(a1))), @bitCast(a2), @bitCast(a3), @bitCast(a4), @truncate(@as(i64, @bitCast(a5)))),
++        282 => sys.SYS_userfaultfd(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        283 => sys.SYS_membarrier(@truncate(@as(i64, @bitCast(a1))), @truncate(@as(i64, @bitCast(a2))), @truncate(@as(i64, @bitCast(a3)))),
++        284 => sys.SYS_mlock2(@bitCast(a1), @bitCast(a2), @truncate(@as(i64, @bitCast(a3)))),
++        285 => sys.SYS_copy_file_range(@truncate(@as(i64, @bitCast(a1))), @bitCast(a2), @truncate(@as(i64, @bitCast(a3))), @bitCast(a4), @bitCast(a5), @truncate(@as(i64, @bitCast(a6)))),
++        286 => sys.SYS_preadv2(@truncate(@as(i64, @bitCast(a1))), @bitCast(a2), @truncate(@as(i64, @bitCast(a3))), @bitCast(a4), @bitCast(a5), @truncate(@as(i64, @bitCast(a6)))),
++        287 => sys.SYS_pwritev2(@truncate(@as(i64, @bitCast(a1))), @bitCast(a2), @truncate(@as(i64, @bitCast(a3))), @bitCast(a4), @bitCast(a5), @truncate(@as(i64, @bitCast(a6)))),
++        288 => sys.SYS_pkey_mprotect(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        289 => sys.SYS_pkey_alloc(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        290 => sys.SYS_pkey_free(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        291 => sys.SYS_statx(@truncate(@as(i64, @bitCast(a1))), @bitCast(a2), @truncate(@as(i64, @bitCast(a3))), @truncate(@as(i64, @bitCast(a4))), @bitCast(a5)),
++        292 => sys.SYS_io_pgetevents(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        293 => sys.SYS_rseq(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        294 => sys.SYS_kexec_file_load(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        424 => sys.SYS_pidfd_send_signal(@truncate(@as(i64, @bitCast(a1))), @truncate(@as(i64, @bitCast(a2))), @bitCast(a3), @truncate(@as(i64, @bitCast(a4)))),
++        425 => sys.SYS_io_uring_setup(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        426 => sys.SYS_io_uring_enter(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        427 => sys.SYS_io_uring_register(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        428 => sys.SYS_open_tree(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        429 => sys.SYS_move_mount(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        430 => sys.SYS_fsopen(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        431 => sys.SYS_fsconfig(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        432 => sys.SYS_fsmount(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        433 => sys.SYS_fspick(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        434 => sys.SYS_pidfd_open(@truncate(@as(i64, @bitCast(a1))), @truncate(@as(i64, @bitCast(a2)))),
++        435 => sys.SYS_clone3(@bitCast(a1), @bitCast(a2)),
++        436 => sys.SYS_close_range(@truncate(@as(i64, @bitCast(a1))), @truncate(@as(i64, @bitCast(a2))), @truncate(@as(i64, @bitCast(a3)))),
++        437 => sys.SYS_openat2(@truncate(@as(i64, @bitCast(a1))), @bitCast(a2), @bitCast(a3), @bitCast(a4)),
++        438 => sys.SYS_pidfd_getfd(@truncate(@as(i64, @bitCast(a1))), @truncate(@as(i64, @bitCast(a2))), @truncate(@as(i64, @bitCast(a3)))),
++        439 => sys.SYS_faccessat2(@truncate(@as(i64, @bitCast(a1))), @bitCast(a2), @truncate(@as(i64, @bitCast(a3))), @truncate(@as(i64, @bitCast(a4)))),
++        440 => sys.SYS_process_madvise(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        441 => sys.SYS_epoll_pwait2(@truncate(@as(i64, @bitCast(a1))), @bitCast(a2), @truncate(@as(i64, @bitCast(a3))), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        442 => sys.SYS_mount_setattr(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        444 => sys.SYS_landlock_create_ruleset(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        445 => sys.SYS_landlock_add_rule(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        446 => sys.SYS_landlock_restrict_self(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        448 => sys.SYS_process_mrelease(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        449 => sys.SYS_futex_waitv(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        450 => sys.SYS_set_mempolicy_home_node(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        451 => sys.SYS_cachestat(@bitCast(a1), @bitCast(a2), @bitCast(a3), @bitCast(a4), @bitCast(a5), @bitCast(a6)),
++        452 => sys.SYS_fchmodat2(@truncate(@as(i64, @bitCast(a1))), @bitCast(a2), @truncate(@as(i64, @bitCast(a3))), @truncate(@as(i64, @bitCast(a4)))),
++        else => SYS__syscall(
++            @intCast(nr),
++            @bitCast(a1),
++            @bitCast(a2),
++            @bitCast(a3),
++            @bitCast(a4),
++            @bitCast(a5),
++            @bitCast(a6),
++        ),
++    };
++}
++
++inline fn dispatch(
++    comptime number: SYS,
++    a1: usize,
++    a2: usize,
++    a3: usize,
++    a4: usize,
++    a5: usize,
++    a6: usize,
++) usize {
++    const nr = @intFromEnum(number);
++    // exit (93), exit_group (94), rt_sigreturn (139): never poll signals or restart.
++    if (nr == 93 or nr == 94 or nr == 139) {
++        return @bitCast(rawDispatch(nr, a1, a2, a3, a4, a5, a6));
++    }
++    while (true) {
++        const r = rawDispatch(nr, a1, a2, a3, a4, a5, a6);
++        if (!syscallAgain(r)) return @bitCast(r);
++    }
++}
++
++pub inline fn syscall0(comptime number: SYS) usize {
++    return dispatch(number, 0, 0, 0, 0, 0, 0);
++}
++
++pub inline fn syscall1(comptime number: SYS, arg1: usize) usize {
++    return dispatch(number, arg1, 0, 0, 0, 0, 0);
++}
++
++pub inline fn syscall2(comptime number: SYS, arg1: usize, arg2: usize) usize {
++    return dispatch(number, arg1, arg2, 0, 0, 0, 0);
++}
++
++pub inline fn syscall3(comptime number: SYS, arg1: usize, arg2: usize, arg3: usize) usize {
++    return dispatch(number, arg1, arg2, arg3, 0, 0, 0);
++}
++
++pub inline fn syscall4(comptime number: SYS, arg1: usize, arg2: usize, arg3: usize, arg4: usize) usize {
++    return dispatch(number, arg1, arg2, arg3, arg4, 0, 0);
++}
++
++pub inline fn syscall5(comptime number: SYS, arg1: usize, arg2: usize, arg3: usize, arg4: usize, arg5: usize) usize {
++    return dispatch(number, arg1, arg2, arg3, arg4, arg5, 0);
++}
++
++pub inline fn syscall6(
++    comptime number: SYS,
++    arg1: usize,
++    arg2: usize,
++    arg3: usize,
++    arg4: usize,
++    arg5: usize,
++    arg6: usize,
++) usize {
++    return dispatch(number, arg1, arg2, arg3, arg4, arg5, arg6);
++}
+diff --git a/lib/std/start.zig b/lib/std/start.zig
+index 01b33ba5..96e295ac 100644
+--- a/lib/std/start.zig
++++ b/lib/std/start.zig
+@@ -4,6 +4,7 @@ const builtin = @import("builtin");
+ const native_arch = builtin.cpu.arch;
+ const native_os = builtin.os.tag;
+ const is_wasm = native_arch.isWasm();
++const is_wasm_non_linux = is_wasm and native_os != .linux;
+ 
+ const std = @import("std.zig");
+ const assert = std.debug.assert;
+@@ -64,6 +65,24 @@ comptime {
+             // Only call main when defined. For WebAssembly it's allowed to pass `-fno-entry` in which
+             // case it's not required to provide an entrypoint such as main.
+             if (!@hasDecl(root, start_sym_name) and @hasDecl(root, "main")) @export(&wasm_freestanding_start, .{ .name = start_sym_name });
++        } else if (native_arch == .wasm64 and native_os == .linux) {
++            if (!@hasDecl(root, start_sym_name)) {
++                @export(&posixCallMainAndExit, .{ .name = "__zig_wasm64_start_c" });
++                asm (
++                    \\.globaltype __stack_pointer, i64
++                    \\.functype __zig_wasm64_start_c (i64) -> ()
++                    \\.globl _start
++                    \\.type _start,@function
++                    \\_start:
++                    \\  .functype _start () -> ()
++                    \\  global.get __stack_pointer
++                    \\  call __zig_wasm64_start_c
++                    \\  unreachable
++                    \\  end_function
++                );
++            }
++            @export(&std.os.linux.wasm64.signalPollImpl, .{ .name = "__submilli_signal_poll" });
++            @export(&std.os.linux.wasm64.threadStartImpl, .{ .name = "__submilli_thread_start" });
+         } else switch (native_os) {
+             .other, .freestanding, .@"3ds", .psp, .vita => {},
+             else => if (!@hasDecl(root, start_sym_name)) @export(&_start, .{ .name = start_sym_name }),
+@@ -534,13 +553,14 @@ fn posixCallMainAndExit(argc_argv_ptr: [*]usize) callconv(.c) noreturn {
+                 else => continue,
+             }
+         }
+-        break :init @as([*]elf.Phdr, @ptrFromInt(at_phdr))[0..at_phnum];
++        var empty_phdrs: [0]elf.Phdr = .{};
++        break :init if (at_phnum == 0) &empty_phdrs else @as([*]elf.Phdr, @ptrFromInt(at_phdr))[0..at_phnum];
+     };
+ 
+     // Apply the initial relocations as early as possible in the startup process. We cannot
+     // make calls yet on some architectures (e.g. MIPS) *because* they haven't been applied yet,
+     // so this must be fully inlined.
+-    if (builtin.link_mode == .static and builtin.position_independent_executable) {
++    if (builtin.link_mode == .static and builtin.position_independent_executable and !is_wasm) {
+         @call(.always_inline, std.pie.relocate, .{phdrs});
+     }
+ 
+@@ -573,18 +593,22 @@ fn posixCallMainAndExit(argc_argv_ptr: [*]usize) callconv(.c) noreturn {
+         expandStackSize(phdrs);
+     }
+ 
+-    const opt_init_array_start = @extern([*]const *const fn () callconv(.c) void, .{
+-        .name = "__init_array_start",
+-        .linkage = .weak,
+-    });
+-    const opt_init_array_end = @extern([*]const *const fn () callconv(.c) void, .{
+-        .name = "__init_array_end",
+-        .linkage = .weak,
+-    });
+-    if (opt_init_array_start) |init_array_start| {
+-        const init_array_end = opt_init_array_end.?;
+-        const slice = init_array_start[0 .. init_array_end - init_array_start];
+-        for (slice) |func| func();
++    if (native_arch == .wasm64 and native_os == .linux) {
++        std.os.linux.wasm64.__wasm_call_ctors();
++    } else {
++        const opt_init_array_start = @extern([*]const *const fn () callconv(.c) void, .{
++            .name = "__init_array_start",
++            .linkage = .weak,
++        });
++        const opt_init_array_end = @extern([*]const *const fn () callconv(.c) void, .{
++            .name = "__init_array_end",
++            .linkage = .weak,
++        });
++        if (opt_init_array_start) |init_array_start| {
++            const init_array_end = opt_init_array_end.?;
++            const slice = init_array_start[0 .. init_array_end - init_array_start];
++            for (slice) |func| func();
++        }
+     }
+ 
+     std.process.exit(callMainWithArgs(argc, argv, envp));
+@@ -666,7 +690,7 @@ fn main(c_argc: c_int, c_argv: [*][*:0]c_char, c_envp: [*:null]?[*:0]c_char) cal
+ fn mainWithoutEnv(c_argc: c_int, c_argv: [*][*:0]c_char) callconv(.c) c_int {
+     const argv = @as([*][*:0]u8, @ptrCast(c_argv))[0..@intCast(c_argc)];
+     const environ: [:null]?[*:0]u8 = switch (builtin.os.tag) {
+-        .wasi, .emscripten => environ: {
++        .wasi, .emscripten, .linux => environ: {
+             const c_environ = std.c.environ;
+             var env_count: usize = 0;
+             while (c_environ[env_count] != null) : (env_count += 1) {}
+@@ -686,7 +710,7 @@ fn mainWithoutEnv(c_argc: c_int, c_argv: [*][*:0]c_char) callconv(.c) c_int {
+ /// General error message for a malformed return type
+ const bad_main_ret = "expected return type of main to be 'void', '!void', 'noreturn', 'u8', or '!u8'";
+ 
+-const use_debug_allocator = !is_wasm and switch (builtin.mode) {
++const use_debug_allocator = !is_wasm_non_linux and switch (builtin.mode) {
+     .Debug => true,
+     .ReleaseSafe => !builtin.link_libc, // Not ideal, but the best we have for now.
+     .ReleaseFast, .ReleaseSmall => !builtin.link_libc and builtin.single_threaded, // Also not ideal.
+@@ -705,7 +729,7 @@ inline fn callMain(args: std.process.Args.Vector, environ: std.process.Environ.B
+         debug_allocator.allocator()
+     else if (builtin.link_libc)
+         std.heap.c_allocator
+-    else if (is_wasm)
++    else if (is_wasm_non_linux)
+         std.heap.wasm_allocator
+     else if (!builtin.single_threaded)
+         std.heap.smp_allocator
+@@ -716,7 +740,7 @@ inline fn callMain(args: std.process.Args.Vector, environ: std.process.Environ.B
+         _ = debug_allocator.deinit(); // Leaks do not affect return code.
+     };
+ 
+-    const arena_backing_allocator = if (is_wasm) gpa else std.heap.page_allocator;
++    const arena_backing_allocator = if (is_wasm_non_linux) gpa else std.heap.page_allocator;
+ 
+     var arena_allocator = std.heap.ArenaAllocator.init(arena_backing_allocator);
+     defer arena_allocator.deinit();
+diff --git a/lib/std/zig/LibCDirs.zig b/lib/std/zig/LibCDirs.zig
+index 5d2313e5..07a26311 100644
+--- a/lib/std/zig/LibCDirs.zig
++++ b/lib/std/zig/LibCDirs.zig
+@@ -185,7 +185,9 @@ pub fn detectFromBuilding(
+ 
+     const generic_name = libCGenericName(target);
+     // Some architecture families are handled by the same set of headers.
+-    const arch_name = if (target.isMuslLibC() or target.isWasiLibC())
++    const arch_name = if (target.isWasiLibC())
++        "wasm"
++    else if (target.isMuslLibC())
+         std.zig.target.muslArchNameHeaders(target.cpu.arch)
+     else if (target.isGnuLibC())
+         std.zig.target.glibcArchNameHeaders(target.cpu.arch)
+diff --git a/lib/std/zig/LibCInstallation.zig b/lib/std/zig/LibCInstallation.zig
+index 6a3f4b48..c130fdeb 100644
+--- a/lib/std/zig/LibCInstallation.zig
++++ b/lib/std/zig/LibCInstallation.zig
+@@ -750,7 +750,13 @@ pub const CrtBasenames = struct {
+         };
+ 
+         return switch (target.os.tag) {
+-            .linux => switch (mode) {
++            .linux => if (target.cpu.arch == .wasm64) switch (mode) {
++                .dynamic_lib => .{},
++                .dynamic_exe => .{ .crt0 = "crt1.o" },
++                .dynamic_pie => .{ .crt0 = "Scrt1.o" },
++                .static_exe => .{ .crt0 = "crt1.o" },
++                .static_pie => .{ .crt0 = "rcrt1.o" },
++            } else switch (mode) {
+                 .dynamic_lib => .{
+                     .crti = "crti.o",
+                     .crtn = "crtn.o",
+diff --git a/lib/std/zig/system.zig b/lib/std/zig/system.zig
+index 61f78093..66c058c4 100644
+--- a/lib/std/zig/system.zig
++++ b/lib/std/zig/system.zig
+@@ -165,7 +165,7 @@ pub fn getExternalExecutor(
+         };
+     }
+ 
+-    if (options.allow_wasmtime and candidate.cpu.arch.isWasm()) {
++    if (options.allow_wasmtime and candidate.cpu.arch.isWasm() and candidate.os.tag != .linux) {
+         return .{ .wasmtime = "wasmtime" };
+     }
+ 
+@@ -545,6 +545,7 @@ fn detectNativeCpuAndFeatures(io: Io, cpu_arch: Target.Cpu.Arch, os: Target.Os,
+     // of the respective switch prong.
+     switch (builtin.cpu.arch) {
+         .loongarch32, .loongarch64 => return @import("system/loongarch.zig").detectNativeCpuAndFeatures(cpu_arch, os, query),
++        .wasm64 => if (os.tag == .linux) return Target.Cpu.baseline(.wasm64, os),
+         .x86_64, .x86 => return @import("system/x86.zig").detectNativeCpuAndFeatures(cpu_arch, os, query),
+         else => {},
+     }
+@@ -958,13 +959,14 @@ fn glibcVerFromSoFile(file_reader: *Io.File.Reader) !std.SemanticVersion {
+ fn detectAbiAndDynamicLinker(io: Io, cpu: Target.Cpu, os: Target.Os, query: Target.Query) !Target {
+     const native_target_has_ld = comptime Target.DynamicLinker.kind(builtin.os.tag) != .none;
+     const is_linux = builtin.target.os.tag == .linux;
++    const is_wasm_linux = is_linux and builtin.target.cpu.arch.isWasm();
+     const is_illumos = builtin.target.os.tag == .illumos;
+     const is_darwin = builtin.target.os.tag.isDarwin();
+     const have_all_info = query.dynamic_linker != null and
+         query.abi != null and (!is_linux or query.abi.?.isGnu());
+     const os_is_non_native = query.os_tag != null;
+     // The illumos environment is always the same.
+-    if (!native_target_has_ld or have_all_info or os_is_non_native or is_illumos or is_darwin) {
++    if (!native_target_has_ld or have_all_info or os_is_non_native or is_illumos or is_darwin or is_wasm_linux) {
+         return defaultAbiAndDynamicLinker(cpu, os, query);
+     }
+     if (query.abi) |abi| {
+diff --git a/lib/std/zig/target.zig b/lib/std/zig/target.zig
+index 430db3c3..f24e3e90 100644
+--- a/lib/std/zig/target.zig
++++ b/lib/std/zig/target.zig
+@@ -104,6 +104,7 @@ pub const available_libcs = [_]ArchOsAbi{
+     .{ .arch = .sparc64, .os = .netbsd, .abi = .none, .os_ver = .{ .major = 1, .minor = 4, .patch = 0 } },
+     .{ .arch = .sparc64, .os = .openbsd, .abi = .none, .os_ver = .{ .major = 3, .minor = 0, .patch = 0 } },
+     .{ .arch = .wasm32, .os = .wasi, .abi = .musl },
++    .{ .arch = .wasm64, .os = .linux, .abi = .musl },
+     .{ .arch = .x86, .os = .freebsd, .abi = .none },
+     .{ .arch = .x86, .os = .linux, .abi = .gnu, .glibc_triple = "i686-linux-gnu" },
+     .{ .arch = .x86, .os = .linux, .abi = .musl },
+@@ -192,6 +193,7 @@ pub fn osArchName(target: *const std.Target) [:0]const u8 {
+             .powerpc, .powerpcle, .powerpc64, .powerpc64le => "powerpc",
+             .riscv32, .riscv64 => "riscv",
+             .sparc, .sparc64 => "sparc",
++            .wasm64 => "aarch64",
+             .x86, .x86_64 => "x86",
+             else => @tagName(target.cpu.arch),
+         },
+@@ -216,7 +218,8 @@ pub fn muslArchName(arch: std.Target.Cpu.Arch, abi: std.Target.Abi) [:0]const u8
+             .riscv32 => "riscv32",
+             .riscv64 => "riscv64",
+             .s390x => "s390x",
+-            .wasm32, .wasm64 => "wasm",
++            .wasm32 => "wasm",
++            .wasm64 => "wasm64",
+             .x86 => "i386",
+             .x86_64 => "x86_64",
+             else => unreachable,
+diff --git a/src/Compilation.zig b/src/Compilation.zig
+index 695dd891..9736dec6 100644
+--- a/src/Compilation.zig
++++ b/src/Compilation.zig
+@@ -6709,6 +6709,13 @@ pub fn addCCArgs(
+     const llvm_triple = try @import("codegen/llvm.zig").targetTriple(arena, target);
+     try argv.appendSlice(&[_][]const u8{ "-target", llvm_triple });
+ 
++    if (target.cpu.arch == .wasm64 and target.os.tag == .linux) {
++        switch (ext) {
++            .cpp, .hpp, .mm, .hmm => try argv.append("-fwasm-exceptions"),
++            else => {},
++        }
++    }
++
+     if (target.cpu.arch.isThumb()) {
+         try argv.append(switch (ext) {
+             .assembly, .assembly_with_cpp => "-Wa,-mthumb",
+diff --git a/src/Compilation/Config.zig b/src/Compilation/Config.zig
+index 3687db7b..99b549fb 100644
+--- a/src/Compilation/Config.zig
++++ b/src/Compilation/Config.zig
+@@ -170,6 +170,9 @@ pub fn resolve(options: Options) ResolveError!Config {
+             if (options.shared_memory == true) return error.SharedMemoryIsWasmOnly;
+             break :b false;
+         }
++        if (target.cpu.arch == .wasm64 and target.os.tag == .linux) {
++            break :b false;
++        }
+         if (options.output_mode == .Obj) {
+             if (options.shared_memory == true) return error.ObjectFilesCannotShareMemory;
+             break :b false;
+@@ -280,7 +283,7 @@ pub fn resolve(options: Options) ResolveError!Config {
+ 
+         if (explicitly_exe_or_dyn_lib and link_libc) {
+             // When using the native glibc/musl ABI, dynamic linking is usually what people want.
+-            if (options.resolved_target.is_native_abi and (target.isGnuLibC() or target.isMuslLibC())) {
++            if (options.resolved_target.is_native_abi and (target.isGnuLibC() or target.isMuslLibC()) and !target.cpu.arch.isWasm()) {
+                 break :b .dynamic;
+             }
+ 
+@@ -308,13 +311,15 @@ pub fn resolve(options: Options) ResolveError!Config {
+         break :b options.link_libunwind orelse false;
+     };
+ 
+-    const import_memory = options.import_memory orelse (options.output_mode == .Obj);
++    const is_wasm64_linux = target.cpu.arch == .wasm64 and target.os.tag == .linux;
++    const import_memory = options.import_memory orelse (!is_wasm64_linux and options.output_mode == .Obj);
+     const export_memory = b: {
+         if (link_mode == .dynamic) {
+             if (options.export_memory == true) return error.ExportMemoryAndDynamicIncompatible;
+             break :b false;
+         }
+         if (options.export_memory) |x| break :b x;
++        if (is_wasm64_linux) break :b false;
+         break :b !import_memory;
+     };
+ 
+@@ -360,6 +365,8 @@ pub fn resolve(options: Options) ResolveError!Config {
+         // and not an object file or executable.
+         if (!use_lib_llvm and options.emit_bin) break :b false;
+ 
++        if (is_wasm64_linux) break :b true;
++
+         // Prefer LLVM for release builds.
+         if (root_optimize_mode != .Debug) break :b true;
+ 
+diff --git a/src/codegen/llvm.zig b/src/codegen/llvm.zig
+index 1ba3b272..33b1a998 100644
+--- a/src/codegen/llvm.zig
++++ b/src/codegen/llvm.zig
+@@ -199,6 +199,7 @@ pub fn targetTriple(allocator: Allocator, target: *const std.Target) ![]const u8
+         => "nvidia",
+         .mesa3d,
+         => "mesa",
++        .linux => if (target.cpu.arch == .wasm64) "submilli" else "unknown",
+         else => "unknown",
+     });
+     try llvm_triple.append('-');
+@@ -4721,6 +4722,12 @@ const struct_layout_version = 2;
+ pub const optional_layout_version = 3;
+ 
+ pub fn initializeLLVMTarget(arch: std.Target.Cpu.Arch) void {
++    _ = arch;
++    bindings.InitializeAllTargets();
++}
++
++const initializeLLVMTargetUnused = struct {
++    fn unused(arch: std.Target.Cpu.Arch) void {
+     switch (arch) {
+         .aarch64, .aarch64_be => {
+             bindings.LLVMInitializeAArch64Target();
+@@ -4918,3 +4925,4 @@ pub fn initializeLLVMTarget(arch: std.Target.Cpu.Arch) void {
+         => unreachable,
+     }
+ }
++};
+diff --git a/src/codegen/llvm/bindings.zig b/src/codegen/llvm/bindings.zig
+index 2baabe99..04e5febb 100644
+--- a/src/codegen/llvm/bindings.zig
++++ b/src/codegen/llvm/bindings.zig
+@@ -338,6 +338,9 @@ extern fn ZigLLVMWriteArchive(
+ pub const ParseCommandLineOptions = ZigLLVMParseCommandLineOptions;
+ extern fn ZigLLVMParseCommandLineOptions(argc: usize, argv: [*]const [*:0]const u8) void;
+ 
++pub const InitializeAllTargets = ZigLLVMInitializeAllTargets;
++extern fn ZigLLVMInitializeAllTargets() void;
++
+ pub const GetHostCPUName = LLVMGetHostCPUName;
+ extern fn LLVMGetHostCPUName() ?[*:0]u8;
+ 
+diff --git a/src/libs/libcxx.zig b/src/libs/libcxx.zig
+index 316ac6d8..35c448d2 100644
+--- a/src/libs/libcxx.zig
++++ b/src/libs/libcxx.zig
+@@ -537,6 +537,9 @@ pub fn addCxxArgs(
+     try cflags.append("-D_LIBCPP_HAS_NO_STD_MODULES");
+     if (target.os.tag == .linux) {
+         try cflags.append("-D_LIBCPP_HAS_TIME_ZONE_DATABASE");
++        if (target.cpu.arch == .wasm64) {
++            try cflags.append("-fwasm-exceptions");
++        }
+     }
+     // See libcxx/include/__algorithm/pstl_backends/cpu_backends/backend.h
+     // for potentially enabling some fancy features here, which would
+diff --git a/src/libs/libunwind.zig b/src/libs/libunwind.zig
+index c1437d39..ee8cd33b 100644
+--- a/src/libs/libunwind.zig
++++ b/src/libs/libunwind.zig
+@@ -29,8 +29,9 @@ pub fn buildStaticLib(comp: *Compilation, prog_node: std.Progress.Node) BuildErr
+     const io = comp.io;
+     const output_mode = .Lib;
+     const target = &comp.root_mod.resolved_target.result;
++    const is_wasm64_linux = target.cpu.arch == .wasm64 and target.os.tag == .linux;
+     const unwind_tables: std.builtin.UnwindTables =
+-        if (target.cpu.arch == .x86 and target.os.tag == .windows) .none else .async;
++        if ((target.cpu.arch == .x86 and target.os.tag == .windows) or is_wasm64_linux) .none else .async;
+     const config = Compilation.Config.resolve(.{
+         .output_mode = output_mode,
+         .resolved_target = comp.root_mod.resolved_target,
+@@ -86,15 +87,19 @@ pub fn buildStaticLib(comp: *Compilation, prog_node: std.Progress.Node) BuildErr
+     };
+ 
+     const root_name = "unwind";
+-    var c_source_files: [unwind_src_list.len]Compilation.CSourceFile = undefined;
+-    for (unwind_src_list, 0..) |unwind_src, i| {
++    const src_slice: []const []const u8 = if (is_wasm64_linux)
++        &wasm_unwind_src_list
++    else
++        &unwind_src_list;
++    var c_source_files = try arena.alloc(Compilation.CSourceFile, src_slice.len);
++    for (src_slice, 0..) |unwind_src, i| {
+         var cflags = std.array_list.Managed([]const u8).init(arena);
+ 
+         switch (Compilation.classifyFileExt(unwind_src)) {
+             .c => {
+                 try cflags.appendSlice(&.{
+                     "-std=c99",
+-                    "-fexceptions",
++                    if (is_wasm64_linux) "-fwasm-exceptions" else "-fexceptions",
+                 });
+             },
+             .cpp => {
+@@ -157,7 +162,7 @@ pub fn buildStaticLib(comp: *Compilation, prog_node: std.Progress.Node) BuildErr
+         .emit_bin = .yes_cache,
+         .function_sections = true,
+         .data_sections = true,
+-        .c_source_files = &c_source_files,
++        .c_source_files = c_source_files,
+         .verbose_cc = comp.verbose_cc,
+         .verbose_link = comp.verbose_link,
+         .verbose_air = comp.verbose_air,
+@@ -191,6 +196,10 @@ pub fn buildStaticLib(comp: *Compilation, prog_node: std.Progress.Node) BuildErr
+     comp.libunwind_static_lib = crt_file;
+ }
+ 
++const wasm_unwind_src_list = [_][]const u8{
++    "libunwind" ++ path.sep_str ++ "src" ++ path.sep_str ++ "Unwind-wasm.c",
++};
++
+ const unwind_src_list = [_][]const u8{
+     "libunwind" ++ path.sep_str ++ "src" ++ path.sep_str ++ "libunwind.cpp",
+     "libunwind" ++ path.sep_str ++ "src" ++ path.sep_str ++ "Unwind-EHABI.cpp",
+diff --git a/src/libs/musl.zig b/src/libs/musl.zig
+index 0b9b1f7d..115f2f7d 100644
+--- a/src/libs/musl.zig
++++ b/src/libs/musl.zig
+@@ -33,11 +33,13 @@ pub fn buildCrtFile(comp: *Compilation, in_crt_file: CrtFile, prog_node: std.Pro
+             var args = std.array_list.Managed([]const u8).init(arena);
+             try addCcArgs(comp, arena, &args, false);
+             try args.append("-DCRT");
++            const crt1_src = if (comp.getTarget().cpu.arch == .wasm64)
++                try comp.dirs.zig_lib.join(arena, &.{ "libc", "musl", "crt", "wasm64", "crt1.c" })
++            else
++                try comp.dirs.zig_lib.join(arena, &.{ "libc", "musl", "crt", "crt1.c" });
+             var files = [_]Compilation.CSourceFile{
+                 .{
+-                    .src_path = try comp.dirs.zig_lib.join(arena, &.{
+-                        "libc", "musl", "crt", "crt1.c",
+-                    }),
++                    .src_path = crt1_src,
+                     .extra_flags = args.items,
+                     .owner = undefined,
+                 },
+@@ -51,11 +53,13 @@ pub fn buildCrtFile(comp: *Compilation, in_crt_file: CrtFile, prog_node: std.Pro
+             var args = std.array_list.Managed([]const u8).init(arena);
+             try addCcArgs(comp, arena, &args, false);
+             try args.append("-DCRT");
++            const rcrt1_src = if (comp.getTarget().cpu.arch == .wasm64)
++                try comp.dirs.zig_lib.join(arena, &.{ "libc", "musl", "crt", "wasm64", "Scrt1.c" })
++            else
++                try comp.dirs.zig_lib.join(arena, &.{ "libc", "musl", "crt", "rcrt1.c" });
+             var files = [_]Compilation.CSourceFile{
+                 .{
+-                    .src_path = try comp.dirs.zig_lib.join(arena, &.{
+-                        "libc", "musl", "crt", "rcrt1.c",
+-                    }),
++                    .src_path = rcrt1_src,
+                     .extra_flags = args.items,
+                     .owner = undefined,
+                 },
+@@ -70,11 +74,13 @@ pub fn buildCrtFile(comp: *Compilation, in_crt_file: CrtFile, prog_node: std.Pro
+             var args = std.array_list.Managed([]const u8).init(arena);
+             try addCcArgs(comp, arena, &args, false);
+             try args.append("-DCRT");
++            const scrt1_src = if (comp.getTarget().cpu.arch == .wasm64)
++                try comp.dirs.zig_lib.join(arena, &.{ "libc", "musl", "crt", "wasm64", "Scrt1.c" })
++            else
++                try comp.dirs.zig_lib.join(arena, &.{ "libc", "musl", "crt", "Scrt1.c" });
+             var files = [_]Compilation.CSourceFile{
+                 .{
+-                    .src_path = try comp.dirs.zig_lib.join(arena, &.{
+-                        "libc", "musl", "crt", "Scrt1.c",
+-                    }),
++                    .src_path = scrt1_src,
+                     .extra_flags = args.items,
+                     .owner = undefined,
+                 },
+@@ -158,6 +164,13 @@ pub fn buildCrtFile(comp: *Compilation, in_crt_file: CrtFile, prog_node: std.Pro
+ 
+                 var args = std.array_list.Managed([]const u8).init(arena);
+                 try addCcArgs(comp, arena, &args, ext == .o3);
++                if (target.cpu.arch == .wasm64) {
++                    if (mem.eql(u8, dirbasename, "wasm64") and mem.eql(u8, basename, "setjmp.c")) {
++                        try args.append("-mno-exception-handling");
++                    } else if (mem.eql(u8, dirbasename, "wasm64") and mem.eql(u8, basename, "longjmp.c")) {
++                        try args.appendSlice(&.{ "-mllvm", "-wasm-enable-sjlj=false" });
++                    }
++                }
+                 const c_source_file = try c_source_files.addOne();
+                 c_source_file.* = .{
+                     .src_path = try comp.dirs.zig_lib.join(arena, &.{ "libc", src_file }),
+@@ -202,6 +215,7 @@ pub fn buildCrtFile(comp: *Compilation, in_crt_file: CrtFile, prog_node: std.Pro
+                 .powerpc, .powerpc64, .powerpc64le => "-DFAMILY_powerpc",
+                 .riscv32, .riscv64 => "-DFAMILY_riscv",
+                 .s390x => "-DFAMILY_s390x",
++                .wasm64 => "-DFAMILY_wasm64",
+                 .x86, .x86_64 => "-DFAMILY_x86",
+                 else => unreachable,
+             };
+@@ -333,6 +347,7 @@ fn isArchName(name: []const u8) bool {
+         "riscv64",
+         "s390x",
+         "sh",
++        "wasm64",
+         "x32",
+         "x86_64",
+     };
+@@ -1808,6 +1823,27 @@ const src_files = [_][]const u8{
+     "musl/src/unistd/write.c",
+     "musl/src/unistd/writev.c",
+     "musl/src/unistd/x32/lseek.c",
++    "musl/src/env/wasm64/__init_tls.c",
++    "musl/src/env/wasm64/__main_void.c",
++    "musl/src/ldso/wasm64/__dlsym.c",
++    "musl/src/ldso/wasm64/dladdr.c",
++    "musl/src/ldso/wasm64/dlclose.c",
++    "musl/src/ldso/wasm64/dlopen.c",
++    "musl/src/linux/wasm64/cache.c",
++    "musl/src/misc/wasm64/execinfo.c",
++    "musl/src/process/wasm64/_Fork.c",
++    "musl/src/process/wasm64/posix_spawn.c",
++    "musl/src/process/wasm64/posix_spawnp.c",
++    "musl/src/process/wasm64/vfork.c",
++    "musl/src/setjmp/wasm64/longjmp.c",
++    "musl/src/setjmp/wasm64/setjmp.c",
++    "musl/src/signal/wasm64/restore.c",
++    "musl/src/signal/wasm64/siglongjmp.c",
++    "musl/src/signal/wasm64/sigsetjmp.c",
++    "musl/src/thread/wasm64/__set_thread_area.c",
++    "musl/src/thread/wasm64/__unmapself.c",
++    "musl/src/thread/wasm64/clone.c",
++    "musl/src/thread/wasm64/syscall_cp.c",
+ };
+ 
+ const compat_time32_files = [_][]const u8{
+diff --git a/src/link/Lld.zig b/src/link/Lld.zig
+index ffb9020e..8083358a 100644
+--- a/src/link/Lld.zig
++++ b/src/link/Lld.zig
+@@ -174,6 +174,7 @@ const Wasm = struct {
+     export_symbol_names: []const []const u8,
+     /// When true, will allow undefined symbols
+     import_symbols: bool,
++    lib_directories: []const Cache.Directory,
+     fn init(comp: *Compilation, options: link.File.OpenOptions) !Wasm {
+         const default_entry_name: []const u8 = switch (comp.config.wasi_exec_model) {
+             .reactor => "_initialize",
+@@ -193,6 +194,7 @@ const Wasm = struct {
+             .global_base = options.global_base,
+             .export_symbol_names = options.export_symbol_names,
+             .import_symbols = options.import_symbols,
++            .lib_directories = options.lib_directories,
+         };
+     }
+ };
+@@ -1473,10 +1475,22 @@ fn wasmLink(lld: *Lld, arena: Allocator) !void {
+             try argv.append("--shared-memory");
+         }
+ 
++        const is_wasm64_linux = target.cpu.arch == .wasm64 and target.os.tag == .linux;
++        const is_shared = comp.config.output_mode == .Lib and comp.config.link_mode == .dynamic;
++        const is_pic = is_shared or comp.config.pie;
++
++        if (is_wasm64_linux) {
++            try argv.append("--submilli");
++            try argv.append("--keep-section=submilli.target");
++            if (is_pic) {
++                try argv.append("--experimental-pic");
++            }
++        }
++
+         if (wasm.global_base) |global_base| {
+             const arg = try std.fmt.allocPrint(arena, "--global-base={d}", .{global_base});
+             try argv.append(arg);
+-        } else {
++        } else if (!(is_wasm64_linux and is_pic)) {
+             // We prepend it by default, so when a stack overflow happens the runtime will trap correctly,
+             // rather than silently overwrite all global declarations. See https://github.com/ziglang/zig/issues/4496
+             //
+@@ -1534,7 +1548,22 @@ fn wasmLink(lld: *Lld, arena: Allocator) !void {
+         const is_exe_or_dyn_lib = comp.config.output_mode == .Exe or
+             (comp.config.output_mode == .Lib and comp.config.link_mode == .dynamic);
+ 
+-        if (comp.config.link_libc and is_exe_or_dyn_lib) {
++        if (is_wasm64_linux) {
++            for (wasm.lib_directories) |lib_directory| {
++                try argv.append("-L");
++                try argv.append(lib_directory.path orelse ".");
++            }
++            if (comp.libc_installation) |lci| {
++                if (lci.crt_dir) |crt_dir| {
++                    try argv.append("-L");
++                    try argv.append(crt_dir);
++                }
++            }
++            if (comp.config.link_libc and is_exe_or_dyn_lib) {
++                const csu = try comp.getCrtPaths(arena);
++                if (csu.crt0) |p| try argv.append(try p.toString(arena));
++            }
++        } else if (comp.config.link_libc and is_exe_or_dyn_lib) {
+             if (target.os.tag == .wasi) {
+                 try argv.append(try comp.crtFileAsString(
+                     arena,
+@@ -1584,6 +1613,29 @@ fn wasmLink(lld: *Lld, arena: Allocator) !void {
+             try argv.append(try p.toString(arena));
+         }
+ 
++        if (is_wasm64_linux and is_exe_or_dyn_lib) {
++            if (comp.config.link_libcpp) {
++                try argv.append(try comp.libcxx_static_lib.?.full_object_path.toString(arena));
++                try argv.append(try comp.libcxxabi_static_lib.?.full_object_path.toString(arena));
++            }
++            if (comp.config.link_libunwind) {
++                try argv.append(try comp.libunwind_static_lib.?.full_object_path.toString(arena));
++            }
++            if (comp.config.link_libc) {
++                if (comp.libc_installation != null) {
++                    try argv.append("-lc");
++                } else if (target.isMuslLibC()) {
++                    try argv.append(try comp.crtFileAsString(arena, switch (comp.config.link_mode) {
++                        .static => "libc.a",
++                        .dynamic => "libc.so",
++                    }));
++                }
++                if (comp.zigc_static_lib) |zigc| {
++                    try argv.append(try zigc.full_object_path.toString(arena));
++                }
++            }
++        }
++
+         if (compiler_rt_path) |p| {
+             try argv.append(try p.toString(arena));
+         }
+@@ -1594,21 +1646,100 @@ fn wasmLink(lld: *Lld, arena: Allocator) !void {
+ 
+         try spawnLld(comp, arena, argv.items);
+ 
+-        // Give +x to the .wasm file if it is an executable and the OS is WASI.
+-        // Some systems may be configured to execute such binaries directly. Even if that
+-        // is not the case, it means we will get "exec format error" when trying to run
+-        // it, and then can react to that in the same way as trying to run an ELF file
+-        // from a foreign CPU architecture.
+-        if (Io.File.Permissions.has_executable_bit and target.os.tag == .wasi and
++        if (is_wasm64_linux) {
++            try spawnPostlink(comp, arena, wasm.lib_directories, full_out_path);
++        }
++
++        // Give +x to the output file if it is an executable and the OS is WASI or Linux.
++        if (Io.File.Permissions.has_executable_bit and (target.os.tag == .wasi or is_wasm64_linux) and
+             comp.config.output_mode == .Exe)
+         {
+-            // chmod does not interact with umask, so we use a conservative -rwxr--r-- here.
+-            Io.Dir.cwd().setFilePermissions(io, full_out_path, .fromMode(0o744), .{}) catch |err|
++            const perms: Io.File.Permissions = if (is_wasm64_linux) .fromMode(0o755) else .fromMode(0o744);
++            Io.Dir.cwd().setFilePermissions(io, full_out_path, perms, .{}) catch |err|
+                 return diags.fail("{s}: failed to enable executable permissions: {t}", .{ full_out_path, err });
+         }
+     }
+ }
+ 
++fn findPostlinkPath(comp: *Compilation, arena: Allocator) ![]const u8 {
++    const io = comp.io;
++    const exe_name = if (builtin.os.tag == .windows) "wasmos-postlink.exe" else "wasmos-postlink";
++    if (comp.self_exe_path) |self_exe| {
++        if (fs.path.dirname(self_exe)) |self_dir| {
++            const sibling = try fs.path.join(arena, &.{ self_dir, exe_name });
++            if (Io.Dir.cwd().access(io, sibling, .{})) |_| {
++                return sibling;
++            } else |_| {}
++            if (fs.path.dirname(self_dir)) |parent_dir| {
++                const parent_bin = try fs.path.join(arena, &.{ parent_dir, "bin", exe_name });
++                if (Io.Dir.cwd().access(io, parent_bin, .{})) |_| {
++                    return parent_bin;
++                } else |_| {}
++            }
++        }
++    }
++    return exe_name;
++}
++
++fn spawnPostlink(
++    comp: *Compilation,
++    arena: Allocator,
++    lib_directories: []const Cache.Directory,
++    full_out_path: []const u8,
++) !void {
++    const io = comp.io;
++    const gpa = comp.gpa;
++    const diags = &comp.link_diags;
++
++    var post_argv = std.array_list.Managed([]const u8).init(arena);
++    const postlink_exe = try findPostlinkPath(comp, arena);
++    try post_argv.append(postlink_exe);
++
++    for (lib_directories) |lib_directory| {
++        try post_argv.append("-L");
++        try post_argv.append(lib_directory.path orelse ".");
++    }
++    if (comp.libc_installation) |lci| {
++        if (lci.crt_dir) |crt_dir| {
++            try post_argv.append("-L");
++            try post_argv.append(crt_dir);
++        }
++    }
++
++    try post_argv.appendSlice(&.{ full_out_path, "-o", full_out_path });
++
++    if (comp.verbose_link) {
++        try Compilation.dumpArgv(io, post_argv.items);
++    }
++
++    var child = std.process.spawn(io, .{
++        .argv = post_argv.items,
++        .stdin = .ignore,
++        .stdout = .ignore,
++        .stderr = .pipe,
++    }) catch |err| {
++        return diags.fail("unable to spawn {s}: {t}", .{ postlink_exe, err });
++    };
++
++    var stderr_reader = child.stderr.?.readerStreaming(io, &.{});
++    const stderr = stderr_reader.interface.allocRemaining(gpa, .unlimited) catch |err| switch (err) {
++        error.StreamTooLong => unreachable,
++        error.OutOfMemory => |e| return e,
++        error.ReadFailed => return stderr_reader.err.?,
++    };
++    defer gpa.free(stderr);
++
++    const term = child.wait(io) catch |err| {
++        return diags.fail("unable to wait for {s}: {t}", .{ postlink_exe, err });
++    };
++    switch (term) {
++        .exited => |code| if (code != 0) {
++            return diags.fail("{s} failed with exit code {d}: {s}", .{ postlink_exe, code, stderr });
++        },
++        else => return diags.fail("{s} terminated unexpectedly: {s}", .{ postlink_exe, stderr }),
++    }
++}
++
+ fn spawnLld(comp: *Compilation, arena: Allocator, argv: []const []const u8) !void {
+     const io = comp.io;
+     const gpa = comp.gpa;
+diff --git a/src/target.zig b/src/target.zig
+index 3d04c06f..2d7c9d49 100644
+--- a/src/target.zig
++++ b/src/target.zig
+@@ -97,7 +97,8 @@ pub fn alwaysSingleThreaded(target: *const std.Target) bool {
+ 
+ pub fn defaultSingleThreaded(target: *const std.Target) bool {
+     switch (target.cpu.arch) {
+-        .wasm32, .wasm64 => return true,
++        .wasm32 => return true,
++        .wasm64 => if (target.os.tag != .linux) return true,
+         else => {},
+     }
+     switch (target.os.tag) {
+diff --git a/src/zig_llvm.cpp b/src/zig_llvm.cpp
+index 90e46286..f655f5b2 100644
+--- a/src/zig_llvm.cpp
++++ b/src/zig_llvm.cpp
+@@ -43,6 +43,7 @@
+ #include <llvm/Support/CommandLine.h>
+ #include <llvm/Support/FileSystem.h>
+ #include <llvm/Support/Process.h>
++#include <llvm/Support/TargetSelect.h>
+ #include <llvm/Support/TimeProfiler.h>
+ #include <llvm/Support/Timer.h>
+ #include <llvm/Support/raw_ostream.h>
+@@ -492,6 +493,14 @@ bool ZigLLVMWriteArchive(const char *archive_name, const char **file_names, size
+ // The header file in LLD 16 exposed these functions. As of 17 they are only
+ // exposed via a macro ("LLD_HAS_DRIVER") which I have copied and pasted the
+ // body of here so that you don't have to wonder what it is doing.
++void ZigLLVMInitializeAllTargets(void) {
++    llvm::InitializeAllTargetInfos();
++    llvm::InitializeAllTargets();
++    llvm::InitializeAllTargetMCs();
++    llvm::InitializeAllAsmPrinters();
++    llvm::InitializeAllAsmParsers();
++}
++
+ namespace lld {
+     namespace coff {
+         bool link(llvm::ArrayRef<const char *> args, llvm::raw_ostream &stdoutOS,
+diff --git a/src/zig_llvm.h b/src/zig_llvm.h
+index 64da388d..4afd1dbb 100644
+--- a/src/zig_llvm.h
++++ b/src/zig_llvm.h
+@@ -116,6 +116,7 @@ ZIG_EXTERN_C void ZigLLVMEnableBrokenDebugInfoCheck(LLVMContextRef context_ref);
+ ZIG_EXTERN_C bool ZigLLVMGetBrokenDebugInfo(LLVMContextRef context_ref);
+ 
+ ZIG_EXTERN_C void ZigLLVMParseCommandLineOptions(size_t argc, const char *const *argv);
++ZIG_EXTERN_C void ZigLLVMInitializeAllTargets(void);
+ 
+ ZIG_EXTERN_C bool ZigLLDLinkCOFF(int argc, const char **argv, bool can_exit_early, bool disable_output);
+ ZIG_EXTERN_C bool ZigLLDLinkELF(int argc, const char **argv, bool can_exit_early, bool disable_output);

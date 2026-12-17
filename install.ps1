@@ -49,6 +49,7 @@ $LlvmTag     = if ($env:WASMOS_LLVM_TAG)     { $env:WASMOS_LLVM_TAG }     else {
 $MuslTag     = if ($env:WASMOS_MUSL_TAG)     { $env:WASMOS_MUSL_TAG }     else { "musl-1.2.5-abi2-r0" }
 $LibcxxTag   = if ($env:WASMOS_LIBCXX_TAG)   { $env:WASMOS_LIBCXX_TAG }   else { "libcxx-21.1.8-abi2-r0" }
 $RustcTag    = if ($env:WASMOS_RUSTC_TAG)    { $env:WASMOS_RUSTC_TAG }    else { "rustc-1.99.1-abi2-r0" }
+$ZigTag      = if ($env:WASMOS_ZIG_TAG)      { $env:WASMOS_ZIG_TAG }      else { "zig-0.16.0-abi2-r0" }
 
 $ZstdCmd = Get-Command zstd -ErrorAction SilentlyContinue
 $TarCmd  = Get-Command tar  -ErrorAction SilentlyContinue
@@ -114,6 +115,7 @@ try {
     Download-And-Verify "$MuslTag-wasm64.tar.zst"      $Stage
     Download-And-Verify "$LibcxxTag-wasm64.tar.zst"    $Stage
     Download-And-Verify "$RustcTag-$HostId.tar.zst"    (Join-Path $Stage "rustc")
+    Download-And-Verify "$ZigTag-$HostId.tar.zst"      $Stage
 
     # Place wasmos-postlink.exe beside clang.exe
     Copy-Item -Force (Join-Path $Stage "bin\wasmos-postlink.exe") (Join-Path $Stage "llvm\bin\wasmos-postlink.exe")
@@ -136,6 +138,8 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "Staged clang.exe failed self-check." }
     & (Join-Path $Stage "rustc\bin\rustc.exe") --version | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "Staged rustc.exe failed self-check." }
+    & (Join-Path $Stage "bin\zig.exe") version | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "Staged zig.exe failed self-check." }
 
     # Swap into $Prefix on the same filesystem so failure never leaves a broken installation
     if (Test-Path -LiteralPath $Prefix) {

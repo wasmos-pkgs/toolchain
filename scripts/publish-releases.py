@@ -20,7 +20,7 @@ import oci  # noqa: E402
 def resolve_quintet() -> dict[str, str]:
     """Resolve the latest compatible tool set (anchored on the highest rustc version + libcxx)."""
     latest: dict[str, str] = {}
-    for kind in ("postlink", "llvm", "musl", "libcxx", "rustc"):
+    for kind in ("postlink", "llvm", "musl", "libcxx", "rustc", "zig"):
         dirs = sorted((REPO_ROOT / kind).glob("*/tool.toml"))
         if dirs:
             cfg = common.load_tool_toml(dirs[-1].parent)
@@ -54,6 +54,7 @@ def stamp_installers(release_tag: str, tags: dict[str, str], out_dir: pathlib.Pa
         ("MUSL_TAG", "musl"),
         ("LIBCXX_TAG", "libcxx"),
         ("RUSTC_TAG", "rustc"),
+        ("ZIG_TAG", "zig"),
     ):
         tag_val = tags[kind]
         sh_text, n = re.subn(
@@ -79,6 +80,7 @@ def stamp_installers(release_tag: str, tags: dict[str, str], out_dir: pathlib.Pa
         ("MuslTag", "WASMOS_MUSL_TAG", "musl"),
         ("LibcxxTag", "WASMOS_LIBCXX_TAG", "libcxx"),
         ("RustcTag", "WASMOS_RUSTC_TAG", "rustc"),
+        ("ZigTag", "WASMOS_ZIG_TAG", "zig"),
     ):
         tag_val = tags[kind]
         ps_text, n = re.subn(
@@ -124,7 +126,7 @@ def release_notes(release_tag: str, tags: dict[str, str]) -> str:
         "",
         "### Included Components",
     ]
-    for kind in ("postlink", "llvm", "musl", "libcxx", "rustc"):
+    for kind in ("postlink", "llvm", "musl", "libcxx", "rustc", "zig"):
         if kind in tags:
             lines.append(f"- `{kind}`: `{tags[kind]}`")
     lines.extend([
@@ -155,6 +157,8 @@ def main() -> None:
         "libcxx": os.environ.get("RES_LIBCXX", ""),
         "rustc": os.environ.get("RES_RUSTC", ""),
         "rustc-wasm64": os.environ.get("RES_RUSTC_WASM64", ""),
+        "zig": os.environ.get("RES_ZIG", ""),
+        "zig-wasm64": os.environ.get("RES_ZIG_WASM64", ""),
     }
     bad_jobs = {k: v for k, v in job_results.items() if v not in ("success", "skipped", "")}
     if bad_jobs:

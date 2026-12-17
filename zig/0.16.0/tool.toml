@@ -1,0 +1,12 @@
+[tool]
+name = "zig"
+upstream_version = "0.16.0"
+abi = 2
+rev = 0
+description = "Zig 0.16.0 with wasm64-submilli-linux-musl target support (host + self-hosted)"
+
+zig_src_url = "https://ziglang.org/download/0.16.0/zig-0.16.0.tar.xz"
+zig_src_sha256 = "43186959edc87d5c7a1be7b7d2a25efffd22ce5807c7af99067f86f99641bfdf"
+
+hosts = ["linux-amd64", "linux-arm64", "darwin-arm64", "windows-amd64", "linux-wasm64"]
+deps = ["postlink/0.1.0", "llvm/21.1.8", "musl/1.2.5", "libcxx/21.1.8"]
