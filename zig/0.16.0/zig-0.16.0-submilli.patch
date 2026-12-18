@@ -2,7 +2,7 @@ diff --git a/build.zig b/build.zig
 index 83aacca3..fd5957bd 100644
 --- a/build.zig
 +++ b/build.zig
-@@ -848,15 +848,26 @@ fn addCmakeCfgOptionsToExe(
+@@ -848,20 +848,35 @@ fn addCmakeCfgOptionsToExe(
          const lib_suffix = if (static) target.staticLibSuffix()[1..] else target.dynamicLibSuffix()[1..];
          switch (target.os.tag) {
              .linux => {
@@ -38,6 +38,16 @@ index 83aacca3..fd5957bd 100644
              },
              .driverkit, .ios, .maccatalyst, .macos, .tvos, .visionos, .watchos => {
                  mod.link_libcpp = true;
+             },
+             .windows => {
+-                if (target.abi != .msvc) mod.link_libcpp = true;
++                if (target.abi == .msvc) {
++                    exe.linkage = .dynamic;
++                } else {
++                    mod.link_libcpp = true;
++                }
+             },
+             .freebsd => {
 diff --git a/lib/c/malloc.zig b/lib/c/malloc.zig
 index 083825e4..89fc71f8 100644
 --- a/lib/c/malloc.zig
