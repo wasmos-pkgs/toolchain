@@ -920,6 +920,7 @@ def main() -> None:
             [
                 str(bootstrap_zig),
                 "build",
+                *(["-Dtarget=x86_64-windows-msvc"] if is_win else []),
                 "-Denable-llvm",
                 f"-Dconfig_h={config_h}",
                 f"-Dversion-string={cfg['upstream_version']}",
